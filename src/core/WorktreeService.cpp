@@ -107,12 +107,8 @@ QStringList WorktreeService::listLocalBranches(const QString &repoPath) {
     return branches;
 }
 
-QStringList WorktreeService::listBranches(const QString &repoPath, bool includeRemote) {
-    QStringList branches = listLocalBranches(repoPath);
-    if (!includeRemote) {
-        return branches;
-    }
-
+QStringList WorktreeService::listRemoteBranches(const QString &repoPath) {
+    QStringList branches;
     const auto res = GitRunner::run(repoPath, {
         QStringLiteral("for-each-ref"),
         QStringLiteral("--format=%(refname:short)"),
@@ -121,15 +117,27 @@ QStringList WorktreeService::listBranches(const QString &repoPath, bool includeR
     if (!res.ok) {
         return branches;
     }
-
-    QSet<QString> seen(branches.begin(), branches.end());
     for (const QString &line : res.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         const QString b = line.trimmed();
-        if (b.isEmpty() || b.endsWith(QStringLiteral("/HEAD")) || seen.contains(b)) {
-            continue;
+        if (!b.isEmpty() && !b.endsWith(QStringLiteral("/HEAD"))) {
+            branches.append(b);
         }
-        branches.append(b);
-        seen.insert(b);
+    }
+    return branches;
+}
+
+QStringList WorktreeService::listBranches(const QString &repoPath, bool includeRemote) {
+    QStringList branches = listLocalBranches(repoPath);
+    if (!includeRemote) {
+        return branches;
+    }
+
+    QSet<QString> seen(branches.begin(), branches.end());
+    for (const QString &b : listRemoteBranches(repoPath)) {
+        if (!seen.contains(b)) {
+            branches.append(b);
+            seen.insert(b);
+        }
     }
     return branches;
 }
@@ -162,11 +170,54 @@ OperationResult WorktreeService::createWorktree(const CreateWorktreeRequest &req
         return result;
     }
 
+    const QString baseRef = request.baseRef.trimmed();
+    if (request.createNewBranch && request.fetchBeforeCreate) {
+        QString remoteName = QStringLiteral("origin");
+        const int slashPos = baseRef.indexOf(QLatin1Char('/'));
+        if (slashPos > 0) {
+            const QString candidateRemote = baseRef.left(slashPos);
+            const auto remCheck = GitRunner::run(
+                request.repoPath,
+                {QStringLiteral("remote"), QStringLiteral("get-url"), candidateRemote},
+                5000,
+                false
+            );
+            if (remCheck.ok) {
+                remoteName = candidateRemote;
+            }
+        }
+        const auto fetchRes = GitRunner::run(
+            request.repoPath,
+            {QStringLiteral("fetch"), remoteName},
+            60000,
+            false
+        );
+        if (!fetchRes.ok) {
+            result.message = QStringLiteral("拉取远端最新代码失败 (git fetch %1): %2\n若当前离线，请取消勾选“创建前拉取远端”后重试。")
+                                 .arg(remoteName, fetchRes.errorSummary());
+            return result;
+        }
+    }
+
     QStringList args = {QStringLiteral("worktree"), QStringLiteral("add")};
     if (request.createNewBranch) {
+        bool baseIsRemoteRef = false;
+        if (!baseRef.isEmpty()) {
+            const auto verifyRemote = GitRunner::run(request.repoPath, {
+                QStringLiteral("show-ref"),
+                QStringLiteral("--verify"),
+                QStringLiteral("--quiet"),
+                QStringLiteral("refs/remotes/") + baseRef
+            });
+            baseIsRemoteRef = verifyRemote.ok;
+        }
+        if (baseIsRemoteRef) {
+            // 防止基于 origin/develop 切出新分支时把 upstream 误绑到 origin/develop
+            args << QStringLiteral("--no-track");
+        }
         args << QStringLiteral("-b") << branch << targetPath;
-        if (!request.baseRef.trimmed().isEmpty()) {
-            args << request.baseRef.trimmed();
+        if (!baseRef.isEmpty()) {
+            args << baseRef;
         }
     } else {
         args << targetPath << branch;

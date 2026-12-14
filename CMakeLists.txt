@@ -44,8 +44,14 @@ target_link_libraries(wt_core PUBLIC
 option(BUILD_GUI "Build Qt Widgets GUI application" ON)
 
 if(BUILD_GUI)
+    set(APP_ICON_MACOS "${CMAKE_CURRENT_SOURCE_DIR}/resources/AppIcon.icns")
+    set_source_files_properties(${APP_ICON_MACOS} PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources"
+    )
+
     qt_add_executable(WorktreeManager
         MACOSX_BUNDLE
+        ${APP_ICON_MACOS}
         src/main.cpp
         src/ui/MainWindow.h
         src/ui/MainWindow.cpp
@@ -72,6 +78,7 @@ if(BUILD_GUI)
             MACOSX_BUNDLE_GUI_IDENTIFIER "com.local.worktree-manager"
             MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
             MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+            MACOSX_BUNDLE_ICON_FILE "AppIcon.icns"
             MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/resources/Info.plist.in"
         )
     endif()

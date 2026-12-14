@@ -20,6 +20,7 @@ public:
 
     static QStringList listBranches(const QString &repoPath, bool includeRemote = true);
     static QStringList listLocalBranches(const QString &repoPath);
+    static QStringList listRemoteBranches(const QString &repoPath);
 
     static OperationResult createWorktree(
         const CreateWorktreeRequest &request,

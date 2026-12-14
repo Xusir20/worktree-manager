@@ -169,6 +169,7 @@ struct CreateWorktreeRequest {
     QString branchName;
     QString baseRef;
     bool createNewBranch = true;
+    bool fetchBeforeCreate = false;
     QString note;
     QString status = QStringLiteral("active");
     QStringList syncFiles;

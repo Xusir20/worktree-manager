@@ -1,5 +1,6 @@
 <RCC>
     <qresource prefix="/">
+        <file>icons/app_icon.png</file>
         <file>styles/theme_light.qss</file>
         <file>styles/theme_dark.qss</file>
     </qresource>

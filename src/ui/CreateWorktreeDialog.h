@@ -31,8 +31,10 @@ public:
 private:
     void onProjectChanged(int index);
     void onBranchModeChanged();
+    void onBaseBranchChanged();
     void updateTargetPathPreview();
     void validateAndAccept();
+    QString currentBaseRef() const;
 
     QList<ProjectInfo> m_projects;
     AppSettings m_settings;
@@ -51,6 +53,7 @@ private:
     QComboBox *m_statusCombo = nullptr;
     QLineEdit *m_syncFilesEdit = nullptr;
     QComboBox *m_syncModeCombo = nullptr;
+    QCheckBox *m_fetchBeforeCreateCheck = nullptr;
     QCheckBox *m_openIdeCheck = nullptr;
 };
 

@@ -58,6 +58,12 @@ CreateWorktreeDialog::CreateWorktreeDialog(
     m_baseBranchCombo->setEditable(true);
     form->addRow(m_baseBranchLabel, m_baseBranchCombo);
 
+    m_fetchBeforeCreateCheck = new QCheckBox(
+        QStringLiteral("创建前先执行 git fetch 拉取远端最新代码（基于远端分支时自动启用 --no-track）"),
+        this
+    );
+    form->addRow(QString(), m_fetchBeforeCreateCheck);
+
     m_newBranchLabel = new QLabel(QStringLiteral("新分支名:"), this);
     m_newBranchEdit = new QLineEdit(this);
     m_newBranchEdit->setPlaceholderText(QStringLiteral("例如: feat/sso-v2 或 fix/outbox-retry"));
@@ -111,6 +117,8 @@ CreateWorktreeDialog::CreateWorktreeDialog(
 
     connect(m_projectCombo, &QComboBox::currentIndexChanged, this, &CreateWorktreeDialog::onProjectChanged);
     connect(m_newBranchRadio, &QRadioButton::toggled, this, &CreateWorktreeDialog::onBranchModeChanged);
+    connect(m_baseBranchCombo, &QComboBox::currentIndexChanged, this, &CreateWorktreeDialog::onBaseBranchChanged);
+    connect(m_baseBranchCombo, &QComboBox::editTextChanged, this, &CreateWorktreeDialog::onBaseBranchChanged);
     connect(m_newBranchEdit, &QLineEdit::textChanged, this, &CreateWorktreeDialog::updateTargetPathPreview);
     connect(m_existingBranchCombo, &QComboBox::currentTextChanged, this, &CreateWorktreeDialog::updateTargetPathPreview);
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
@@ -129,13 +137,46 @@ void CreateWorktreeDialog::onProjectChanged(int index) {
     }
     const auto &project = m_projects.at(index);
 
+    m_baseBranchCombo->blockSignals(true);
     m_baseBranchCombo->clear();
-    const QStringList allBranches = WorktreeService::listBranches(project.mainRepoPath, true);
-    m_baseBranchCombo->addItems(allBranches);
-    const int defIdx = m_baseBranchCombo->findText(project.defaultBranch);
+
+    const QStringList remoteBranches = WorktreeService::listRemoteBranches(project.mainRepoPath);
+    const QStringList localBranches = WorktreeService::listLocalBranches(project.mainRepoPath);
+
+    // 优先展示常用远端集成分支，再展示本地分支与其他远端分支，清晰区分 [远端] / [本地]
+    QStringList priorityRemotes;
+    for (const QString &cand : {QStringLiteral("origin/develop"),
+                                QStringLiteral("origin/") + project.defaultBranch,
+                                QStringLiteral("origin/main"),
+                                QStringLiteral("origin/master")}) {
+        if (remoteBranches.contains(cand) && !priorityRemotes.contains(cand)) {
+            priorityRemotes.append(cand);
+        }
+    }
+
+    QSet<QString> addedRemotes;
+    for (const QString &b : priorityRemotes) {
+        m_baseBranchCombo->addItem(QStringLiteral("[远端] ") + b, b);
+        addedRemotes.insert(b);
+    }
+    for (const QString &b : localBranches) {
+        m_baseBranchCombo->addItem(QStringLiteral("[本地] ") + b, b);
+    }
+    for (const QString &b : remoteBranches) {
+        if (!addedRemotes.contains(b)) {
+            m_baseBranchCombo->addItem(QStringLiteral("[远端] ") + b, b);
+        }
+    }
+
+    // 默认优先选中 origin/develop 或 origin/<defaultBranch>，其次本地默认分支
+    int defIdx = m_baseBranchCombo->findData(QStringLiteral("origin/develop"));
+    if (defIdx < 0) defIdx = m_baseBranchCombo->findData(QStringLiteral("origin/") + project.defaultBranch);
+    if (defIdx < 0) defIdx = m_baseBranchCombo->findData(project.defaultBranch);
     if (defIdx >= 0) {
         m_baseBranchCombo->setCurrentIndex(defIdx);
     }
+    m_baseBranchCombo->blockSignals(false);
+    onBaseBranchChanged();
 
     m_existingBranchCombo->clear();
     QSet<QString> checkedOutBranches;
@@ -159,12 +200,35 @@ void CreateWorktreeDialog::onBranchModeChanged() {
     const bool isNew = m_newBranchRadio->isChecked();
     m_baseBranchLabel->setVisible(isNew);
     m_baseBranchCombo->setVisible(isNew);
+    m_fetchBeforeCreateCheck->setVisible(isNew);
     m_newBranchLabel->setVisible(isNew);
     m_newBranchEdit->setVisible(isNew);
 
     m_existingBranchLabel->setVisible(!isNew);
     m_existingBranchCombo->setVisible(!isNew);
     updateTargetPathPreview();
+}
+
+QString CreateWorktreeDialog::currentBaseRef() const {
+    const QString text = m_baseBranchCombo->currentText().trimmed();
+    const int idx = m_baseBranchCombo->currentIndex();
+    if (idx >= 0 && m_baseBranchCombo->itemText(idx) == text) {
+        return m_baseBranchCombo->itemData(idx).toString().trimmed();
+    }
+    QString cleaned = text;
+    if (cleaned.startsWith(QStringLiteral("[远端] "))) {
+        cleaned = cleaned.mid(5).trimmed();
+    } else if (cleaned.startsWith(QStringLiteral("[本地] "))) {
+        cleaned = cleaned.mid(5).trimmed();
+    }
+    return cleaned;
+}
+
+void CreateWorktreeDialog::onBaseBranchChanged() {
+    const QString text = m_baseBranchCombo->currentText().trimmed();
+    const QString ref = currentBaseRef();
+    const bool isRemote = text.startsWith(QStringLiteral("[远端] ")) || ref.startsWith(QStringLiteral("origin/"));
+    m_fetchBeforeCreateCheck->setChecked(isRemote);
 }
 
 void CreateWorktreeDialog::updateTargetPathPreview() {
@@ -213,7 +277,8 @@ CreateWorktreeRequest CreateWorktreeDialog::buildRequest() const {
     req.branchName = req.createNewBranch
         ? m_newBranchEdit->text().trimmed()
         : m_existingBranchCombo->currentText().trimmed();
-    req.baseRef = m_baseBranchCombo->currentText().trimmed();
+    req.baseRef = currentBaseRef();
+    req.fetchBeforeCreate = m_fetchBeforeCreateCheck->isChecked();
     req.note = m_noteEdit->text().trimmed();
     req.status = m_statusCombo->currentData().toString();
     req.syncMode = m_syncModeCombo->currentData().toString();

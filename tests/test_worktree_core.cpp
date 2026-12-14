@@ -401,6 +401,7 @@ private slots:
         reqNew.branchName = QStringLiteral("feat/uncommitted-task");
         reqNew.baseRef = QStringLiteral("origin/develop");
         reqNew.createNewBranch = true;
+        reqNew.fetchBeforeCreate = true;
         const OperationResult newRes = WorktreeService::createWorktree(reqNew, nullptr);
         QVERIFY2(newRes.ok, qPrintable(newRes.message));
         QVERIFY(writeTextFile(newRes.createdPath + QStringLiteral("/README.md"), QStringLiteral("# dirty edit\n")));
@@ -438,9 +439,10 @@ private slots:
         QVERIFY(newWt != nullptr);
         QVERIFY(doneWt != nullptr);
 
-        // 未提交的兄弟分支绝不误报已合入，且标记为仅本地，且识别出基底分支为 origin/develop
+        // 未提交的兄弟分支绝不误报已合入，且标记为仅本地、不误绑 origin/develop 上游，且识别出基底分支为 origin/develop
         QVERIFY(newWt->mergedIntoBranches.isEmpty());
         QVERIFY(!newWt->hasRemoteBranch());
+        QVERIFY(newWt->upstreamBranch.isEmpty());
         QCOMPARE(newWt->parentBaseBranch, QStringLiteral("origin/develop"));
 
         // 真实合入的分支标注 develop (本地+远端)，且识别出同名远端分支 origin/feat/merged-task，基底分支为 origin/develop

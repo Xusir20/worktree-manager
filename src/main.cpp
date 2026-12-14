@@ -3,6 +3,7 @@
 #include "ui/TrayManager.h"
 
 #include <QApplication>
+#include <QIcon>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMessageBox>
@@ -11,6 +12,7 @@ int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Worktree Manager"));
     app.setOrganizationName(QStringLiteral("LocalTools"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/icons/app_icon.png")));
     app.setQuitOnLastWindowClosed(false);
 
     // Single-instance guard via local socket
