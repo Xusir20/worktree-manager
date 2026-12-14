@@ -1,5 +1,7 @@
 build/
 build-*/
+dist-win/
+*.zip
 .DS_Store
 *.user
 .idea/

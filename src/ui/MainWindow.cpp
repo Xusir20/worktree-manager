@@ -153,7 +153,11 @@ void MainWindow::setupUi() {
     topBarLayout->setSpacing(10);
 
     m_searchEdit = new QLineEdit(topBar);
+#ifdef Q_OS_WIN
+    m_searchEdit->setPlaceholderText(QStringLiteral("搜索项目名、分支名、中文备注或路径 (Ctrl+K)..."));
+#else
     m_searchEdit->setPlaceholderText(QStringLiteral("搜索项目名、分支名、中文备注或路径 (Cmd+K)..."));
+#endif
     m_searchEdit->setClearButtonEnabled(true);
     topBarLayout->addWidget(m_searchEdit, 1);
 
@@ -810,7 +814,11 @@ void MainWindow::handleProjectListContextMenu(const QPoint &pos) {
         connect(termAct, &QAction::triggered, this, [this, wtCopy]() {
             handleOpenTerminal(wtCopy);
         });
+#ifdef Q_OS_WIN
+        QAction *finderAct = menu.addAction(QStringLiteral("在资源管理器中打开"));
+#else
         QAction *finderAct = menu.addAction(QStringLiteral("在 Finder 中打开"));
+#endif
         connect(finderAct, &QAction::triggered, this, [this, wtCopy]() {
             handleRevealFinder(wtCopy);
         });
@@ -840,11 +848,15 @@ void MainWindow::handleProjectListContextMenu(const QPoint &pos) {
         });
     }
 
+#ifdef Q_OS_WIN
+    QAction *finderAct = menu.addAction(QStringLiteral("在资源管理器中打开"));
+#else
     QAction *finderAct = menu.addAction(QStringLiteral("在 Finder 中打开"));
+#endif
     connect(finderAct, &QAction::triggered, this, [this, projCopy]() {
         QString err;
         if (!IdeLauncher::revealInFinder(projCopy.mainRepoPath, &err)) {
-            QMessageBox::warning(this, QStringLiteral("打开 Finder 失败"), err);
+            QMessageBox::warning(this, QStringLiteral("打开文件管理器失败"), err);
         }
     });
 

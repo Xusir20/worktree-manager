@@ -25,6 +25,14 @@ TrayManager::TrayManager(QObject *parent)
     rebuildTrayMenu();
     m_trayIcon->show();
 
+#ifdef Q_OS_WIN
+    connect(m_trayIcon, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            emit showMainWindowRequested();
+        }
+    });
+#endif
+
     connect(m_popup, &QuickSwitcherPopup::openWorktreeRequested, this, &TrayManager::openWorktreeRequested);
     connect(m_popup, &QuickSwitcherPopup::showMainWindowRequested, this, &TrayManager::showMainWindowRequested);
     connect(m_popup, &QuickSwitcherPopup::refreshRequested, this, &TrayManager::refreshRequested);
@@ -36,6 +44,12 @@ TrayManager::~TrayManager() {
 }
 
 QIcon TrayManager::buildTemplateTrayIcon() const {
+#ifdef Q_OS_WIN
+    QIcon appIcon(QStringLiteral(":/icons/app_icon.png"));
+    if (!appIcon.isNull()) {
+        return appIcon;
+    }
+#endif
     QPixmap pixmap(36, 36);
     pixmap.fill(Qt::transparent);
 
@@ -58,7 +72,9 @@ QIcon TrayManager::buildTemplateTrayIcon() const {
     painter.drawEllipse(QPointF(25, 25), 3.2, 3.2);
 
     QIcon icon(pixmap);
+#ifdef Q_OS_MACOS
     icon.setIsMask(true);
+#endif
     return icon;
 }
 

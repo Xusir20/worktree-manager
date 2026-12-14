@@ -11,7 +11,7 @@
 <p>
   <img src="https://img.shields.io/badge/Qt-6%20Widgets-41CD52?style=flat-square&logo=qt&logoColor=white" alt="Qt 6 Widgets" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20" />
-  <img src="https://img.shields.io/badge/Platform-macOS%2013%2B-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+" />
+  <img src="https://img.shields.io/badge/Platform-macOS%2013%2B%20%7C%20Windows%2010%2F11-111827?style=flat-square&logo=qt&logoColor=white" alt="macOS 与 Windows" />
   <img src="https://img.shields.io/badge/Git-Native%20Worktree-F05032?style=flat-square&logo=git&logoColor=white" alt="Native Git Worktree" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-2563EB?style=flat-square" alt="Apache 2.0 License" /></a>
 </p>
@@ -139,6 +139,24 @@ open build-release/WorktreeManager.app
 ```
 
 > 提示：可将 `build-release/WorktreeManager.app` 复制到 `/Applications`，方便通过聚焦搜索启动或配置登录自启。
+
+### Windows 编译与使用
+
+**方式一：直接下载 GitHub Actions 自动构建包（最省事）**
+
+在仓库顶部的 **Actions -> Build Windows Release** 中打开最新成功记录，下载 `WorktreeManager-Windows-x64` 压缩包，解压后直接运行 `WorktreeManager.exe`。
+
+**方式二：Windows 本地自行编译**
+
+环境依赖：Qt 6（MSVC 2022 64-bit）、Visual Studio Build Tools、CMake 3.21+、Ninja、Git。
+
+在 **Developer PowerShell for VS** 中运行：
+
+```powershell
+.\scripts\build_win.ps1
+```
+
+脚本会自动编译、运行单元测试并调用 `windeployqt` 打包到 `dist-win\WorktreeManager.exe`。
 
 ---
 

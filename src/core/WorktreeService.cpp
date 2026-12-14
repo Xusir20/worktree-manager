@@ -460,6 +460,32 @@ OperationResult WorktreeService::recycleWorktree(
 
         bool moved = QDir().rename(targetCanonical, dstPath);
         if (!moved) {
+#ifdef Q_OS_WIN
+            // Windows 跨盘兜底：使用 robocopy /E /MOVE 完整迁移（退出码 < 8 均为成功）
+            QProcess moveProc;
+            moveProc.start(QStringLiteral("robocopy"), {
+                QDir::toNativeSeparators(targetCanonical),
+                QDir::toNativeSeparators(dstPath),
+                QStringLiteral("/E"),
+                QStringLiteral("/MOVE"),
+                QStringLiteral("/NFL"),
+                QStringLiteral("/NDL"),
+                QStringLiteral("/NJH"),
+                QStringLiteral("/NJS"),
+                QStringLiteral("/NC"),
+                QStringLiteral("/NS")
+            });
+            if (moveProc.waitForStarted(5000) && moveProc.waitForFinished(180000)) {
+                moved = (moveProc.exitStatus() == QProcess::NormalExit
+                         && moveProc.exitCode() < 8
+                         && QDir(dstPath).exists());
+            }
+            if (!moved) {
+                const QString err = QString::fromLocal8Bit(moveProc.readAllStandardError()).trimmed();
+                result.message = QStringLiteral("移动到回收目录失败: ") + (err.isEmpty() ? dstPath : err);
+                return result;
+            }
+#else
             // 跨文件系统兜底，使用系统 mv 完整迁移（不删除源文件直到移动成功）
             QProcess mvProc;
             mvProc.start(QStringLiteral("/bin/mv"), {QStringLiteral("--"), targetCanonical, dstPath});
@@ -471,6 +497,7 @@ OperationResult WorktreeService::recycleWorktree(
                 result.message = QStringLiteral("移动到回收目录失败: ") + (err.isEmpty() ? dstPath : err);
                 return result;
             }
+#endif
         }
         result.recycledPath = dstPath;
     }

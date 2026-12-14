@@ -11,7 +11,7 @@ Built for IDE-first developers who juggle many repositories and parallel feature
 <p>
   <img src="https://img.shields.io/badge/Qt-6%20Widgets-41CD52?style=flat-square&logo=qt&logoColor=white" alt="Qt 6 Widgets" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20" />
-  <img src="https://img.shields.io/badge/Platform-macOS%2013%2B-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+" />
+  <img src="https://img.shields.io/badge/Platform-macOS%2013%2B%20%7C%20Windows%2010%2F11-111827?style=flat-square&logo=qt&logoColor=white" alt="macOS and Windows" />
   <img src="https://img.shields.io/badge/Git-Native%20Worktree-F05032?style=flat-square&logo=git&logoColor=white" alt="Native Git Worktree" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-2563EB?style=flat-square" alt="Apache 2.0 License" /></a>
 </p>
@@ -139,6 +139,24 @@ open build-release/WorktreeManager.app
 ```
 
 > Tip: Copy `build-release/WorktreeManager.app` into `/Applications` to launch it from Spotlight or configure Login Items.
+
+### Build, Test & Run (Windows)
+
+**Option 1: Download Prebuilt Portable Package (Recommended)**
+
+Open the repository's **Actions -> Build Windows Release** workflow, download the `WorktreeManager-Windows-x64` artifact, unzip it, and run `WorktreeManager.exe`.
+
+**Option 2: Build Locally on Windows 10/11**
+
+Prerequisites: Qt 6 (MSVC 2022 64-bit), Visual Studio Build Tools, CMake 3.21+, Ninja, Git.
+
+Run inside a **Developer PowerShell for VS**:
+
+```powershell
+.\scripts\build_win.ps1
+```
+
+The portable output is generated under `dist-win\WorktreeManager.exe`.
 
 ---
 

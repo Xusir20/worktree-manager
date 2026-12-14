@@ -216,7 +216,11 @@ WorktreeCard::WorktreeCard(
     connect(termBtn, &QPushButton::clicked, this, [this]() { emit openInTerminalRequested(m_info); });
     actionRow->addWidget(termBtn);
 
+#ifdef Q_OS_WIN
+    auto *finderBtn = new QPushButton(QStringLiteral("资源管理器"), this);
+#else
     auto *finderBtn = new QPushButton(QStringLiteral("Finder"), this);
+#endif
     connect(finderBtn, &QPushButton::clicked, this, [this]() { emit revealInFinderRequested(m_info); });
     actionRow->addWidget(finderBtn);
 

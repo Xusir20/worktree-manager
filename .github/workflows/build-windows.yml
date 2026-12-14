@@ -1,0 +1,59 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches: [win, main]
+  pull_request:
+    branches: [win, main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.2'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+
+      - name: Configure and Build (Release)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-win-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win-release
+
+      - name: Run Core Unit Tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ctest --test-dir build-win-release --output-on-failure
+
+      - name: Package Portable Windows App
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item build-win-release/WorktreeManager.exe dist-win/
+          windeployqt --release --no-translations dist-win/WorktreeManager.exe
+          Compress-Archive -Path dist-win/* -DestinationPath WorktreeManager-Windows-x64.zip -Force
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WorktreeManager-Windows-x64
+          path: WorktreeManager-Windows-x64.zip

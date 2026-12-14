@@ -10,6 +10,10 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 # Support Homebrew Qt 6 on Apple Silicon and Intel Macs automatically
 if(APPLE)
     list(APPEND CMAKE_PREFIX_PATH "/opt/homebrew/opt/qt" "/usr/local/opt/qt")
@@ -44,14 +48,21 @@ target_link_libraries(wt_core PUBLIC
 option(BUILD_GUI "Build Qt Widgets GUI application" ON)
 
 if(BUILD_GUI)
-    set(APP_ICON_MACOS "${CMAKE_CURRENT_SOURCE_DIR}/resources/AppIcon.icns")
-    set_source_files_properties(${APP_ICON_MACOS} PROPERTIES
-        MACOSX_PACKAGE_LOCATION "Resources"
-    )
+    set(PLATFORM_GUI_SOURCES)
+    if(APPLE)
+        set(APP_ICON_MACOS "${CMAKE_CURRENT_SOURCE_DIR}/resources/AppIcon.icns")
+        set_source_files_properties(${APP_ICON_MACOS} PROPERTIES
+            MACOSX_PACKAGE_LOCATION "Resources"
+        )
+        list(APPEND PLATFORM_GUI_SOURCES ${APP_ICON_MACOS})
+    elseif(WIN32)
+        list(APPEND PLATFORM_GUI_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/resources/AppIcon.rc")
+    endif()
 
     qt_add_executable(WorktreeManager
         MACOSX_BUNDLE
-        ${APP_ICON_MACOS}
+        WIN32
+        ${PLATFORM_GUI_SOURCES}
         src/main.cpp
         src/ui/MainWindow.h
         src/ui/MainWindow.cpp
