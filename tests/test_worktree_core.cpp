@@ -1,0 +1,462 @@
+#include "core/GitRunner.h"
+#include "core/IdeLauncher.h"
+#include "core/MetadataStore.h"
+#include "core/RepoScanner.h"
+#include "core/WorktreeService.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
+#include <QtTest/QtTest>
+
+using namespace wt;
+
+namespace {
+
+bool writeTextFile(const QString &path, const QString &content) {
+    QFileInfo info(path);
+    QDir().mkpath(info.absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    f.write(content.toUtf8());
+    return true;
+}
+
+bool initSampleGitRepo(const QString &repoDir) {
+    QDir().mkpath(repoDir);
+    if (!GitRunner::run(repoDir, {QStringLiteral("init"), QStringLiteral("-b"), QStringLiteral("main")}, 10000, false).ok) {
+        return false;
+    }
+    GitRunner::run(repoDir, {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("TestUser")}, 10000, false);
+    GitRunner::run(repoDir, {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("test@example.com")}, 10000, false);
+
+    writeTextFile(repoDir + QStringLiteral("/.gitignore"), QStringLiteral(".env\n.env.local\n"));
+    writeTextFile(repoDir + QStringLiteral("/pyproject.toml"), QStringLiteral("[project]\nname = \"demo\"\n"));
+    writeTextFile(repoDir + QStringLiteral("/README.md"), QStringLiteral("# Demo\n"));
+    writeTextFile(repoDir + QStringLiteral("/.env"), QStringLiteral("DEMO_ENV=example_value\n"));
+
+    if (!GitRunner::run(repoDir, {QStringLiteral("add"), QStringLiteral(".")}, 10000, false).ok) {
+        return false;
+    }
+    if (!GitRunner::run(repoDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("初始化示例仓库")}, 10000, false).ok) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+class TestWorktreeCore : public QObject {
+    Q_OBJECT
+
+private slots:
+    void testSlugifyAndTargetPath() {
+        QCOMPARE(WorktreeService::slugifyBranch(QStringLiteral("feat/sso-v2")), QStringLiteral("feat-sso-v2"));
+        QCOMPARE(WorktreeService::slugifyBranch(QStringLiteral(" fix/outbox retry ")), QStringLiteral("fix-outbox-retry"));
+        const QString target = WorktreeService::computeTargetPath(
+            QStringLiteral("/tmp/worktrees"),
+            QStringLiteral("DemoApp"),
+            QStringLiteral("feat/api-v2")
+        );
+        QCOMPARE(target, QStringLiteral("/tmp/worktrees/DemoApp/feat-api-v2"));
+        qInfo("分支路径转换校验通过");
+    }
+
+    void testMetadataStoreRoundTrip() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        MetadataStore store(tmp.filePath(QStringLiteral("test.db")));
+        QVERIFY(store.init());
+
+        AppSettings s = store.loadSettings();
+        s.scanRoots = {tmp.filePath(QStringLiteral("projects"))};
+        s.worktreeBaseDir = tmp.filePath(QStringLiteral("worktrees"));
+        s.recycleDir = tmp.filePath(QStringLiteral("worktrees/_recycle"));
+        s.theme = QStringLiteral("dark");
+        QVERIFY(store.saveSettings(s));
+
+        const AppSettings loaded = store.loadSettings();
+        QCOMPARE(loaded.scanRoots, s.scanRoots);
+        QCOMPARE(loaded.worktreeBaseDir, s.worktreeBaseDir);
+        QCOMPARE(loaded.recycleDir, s.recycleDir);
+        QCOMPARE(loaded.theme, QStringLiteral("dark"));
+
+        const QString wtPath = tmp.filePath(QStringLiteral("worktrees/demo/feat-login"));
+        QVERIFY(store.saveWorktreeNote(wtPath, QStringLiteral("SSO登录重构，待补单测"), QStringLiteral("testing")));
+        const WorktreeMeta meta = store.loadWorktreeMeta(wtPath);
+        QCOMPARE(meta.note, QStringLiteral("SSO登录重构，待补单测"));
+        QCOMPARE(meta.status, QStringLiteral("testing"));
+
+        QVERIFY(store.deleteWorktreeMeta(wtPath));
+        const WorktreeMeta afterDel = store.loadWorktreeMeta(wtPath);
+        QVERIFY(afterDel.note.isEmpty());
+
+        // 项目/文件夹备注读写且不覆盖既有 IDE 与同步文件配置
+        const QString folderPath = tmp.filePath(QStringLiteral("workspace-demo"));
+        ProjectConfig cfg;
+        cfg.repoPath = folderPath;
+        cfg.preferredIdeId = QStringLiteral("pycharm");
+        cfg.syncFiles = {QStringLiteral(".env")};
+        cfg.syncMode = QStringLiteral("copy");
+        QVERIFY(store.saveProjectConfig(cfg));
+        QVERIFY(store.saveProjectNote(folderPath, QStringLiteral("多仓库联调组合工作区")));
+
+        ProjectConfig loadedCfg = store.loadProjectConfig(folderPath);
+        QCOMPARE(loadedCfg.preferredIdeId, QStringLiteral("pycharm"));
+        QCOMPARE(loadedCfg.note, QStringLiteral("多仓库联调组合工作区"));
+
+        // 再次保存 IDE 配置不应覆盖项目备注
+        cfg.preferredIdeId = QStringLiteral("zed");
+        QVERIFY(store.saveProjectConfig(cfg));
+        loadedCfg = store.loadProjectConfig(folderPath);
+        QCOMPARE(loadedCfg.preferredIdeId, QStringLiteral("zed"));
+        QCOMPARE(loadedCfg.note, QStringLiteral("多仓库联调组合工作区"));
+        qInfo("SQLite 元数据读写校验通过");
+    }
+
+    void testFullWorktreeLifecycleAndSafetyGuard() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString projectsRoot = tmp.filePath(QStringLiteral("projects"));
+        const QString repoDir = projectsRoot + QStringLiteral("/demo-python");
+        const QString wtBaseDir = tmp.filePath(QStringLiteral("worktrees"));
+        const QString recycleDir = tmp.filePath(QStringLiteral("worktrees/_recycle"));
+        QVERIFY(initSampleGitRepo(repoDir));
+
+        MetadataStore store(tmp.filePath(QStringLiteral("meta.db")));
+        QVERIFY(store.init());
+
+        // 1. 创建新工作树并验证 .env 复制与备注写入
+        CreateWorktreeRequest req;
+        req.repoPath = repoDir;
+        req.repoName = QStringLiteral("demo-python");
+        req.worktreeBaseDir = wtBaseDir;
+        req.branchName = QStringLiteral("feat/sso-login");
+        req.baseRef = QStringLiteral("main");
+        req.createNewBranch = true;
+        req.note = QStringLiteral("实现SSO单点登录回调接口");
+        req.status = QStringLiteral("active");
+        req.syncFiles = {QStringLiteral(".env"), QStringLiteral(".env.local")};
+        req.syncMode = QStringLiteral("copy");
+        req.syncNoteToGitDescription = true;
+
+        const OperationResult createRes = WorktreeService::createWorktree(req, &store);
+        QVERIFY2(createRes.ok, qPrintable(createRes.message));
+        QVERIFY(QDir(createRes.createdPath).exists());
+        QVERIFY(QFileInfo::exists(createRes.createdPath + QStringLiteral("/.env")));
+
+        // 2. 扫描发现项目与工作树（验证不重复统计，且备注与 IDE 推断正确）
+        const QList<IdeInfo> ides = IdeLauncher::detectInstalledIdes();
+        const QList<ProjectInfo> projects = RepoScanner::scanAllProjects(
+            {projectsRoot},
+            store.loadAllWorktreeMeta(),
+            store.loadAllProjectConfigs(),
+            ides
+        );
+        QCOMPARE(projects.size(), 1);
+        QCOMPARE(projects.first().name, QStringLiteral("demo-python"));
+        QCOMPARE(projects.first().worktrees.size(), 2);
+
+        const WorktreeInfo *createdWt = nullptr;
+        const WorktreeInfo *mainWt = nullptr;
+        for (const auto &wtItem : projects.first().worktrees) {
+            if (wtItem.isMainWorktree) {
+                mainWt = &wtItem;
+            } else {
+                createdWt = &wtItem;
+            }
+        }
+        QVERIFY(mainWt != nullptr);
+        QVERIFY(createdWt != nullptr);
+        QCOMPARE(createdWt->branch, QStringLiteral("feat/sso-login"));
+        QCOMPARE(createdWt->displayNote(), QStringLiteral("实现SSO单点登录回调接口"));
+        QCOMPARE(createdWt->gitDescription, QStringLiteral("实现SSO单点登录回调接口"));
+        QVERIFY(!createdWt->isDirty());
+
+        // 3. 禁止回收主工作树
+        const OperationResult rmMainRes = WorktreeService::recycleWorktree(*mainWt, recycleDir, true, false, &store);
+        QVERIFY(!rmMainRes.ok);
+
+        // 4. 在新工作树制造未提交改动，验证安全拦截
+        QVERIFY(writeTextFile(createdWt->path + QStringLiteral("/README.md"), QStringLiteral("# Modified\n")));
+        const RemovalCheckResult dirtyCheck = WorktreeService::inspectRemovalSafety(*createdWt);
+        QVERIFY(!dirtyCheck.canSafelyRemove());
+        QVERIFY(!dirtyCheck.dirtyFiles.isEmpty());
+
+        const OperationResult blockedRes = WorktreeService::recycleWorktree(*createdWt, recycleDir, false, true, &store);
+        QVERIFY(!blockedRes.ok);
+        QVERIFY(QDir(createdWt->path).exists());
+
+        // 5. 恢复干净后验证移入回收目录：原目录已移走、回收目录保留完整文件与 .env、主仓库已 prune
+        QVERIFY(GitRunner::run(createdWt->path, {QStringLiteral("checkout"), QStringLiteral("--"), QStringLiteral("README.md")}, 10000, false).ok);
+        const RemovalCheckResult cleanCheck = WorktreeService::inspectRemovalSafety(*createdWt);
+        QVERIFY(cleanCheck.canSafelyRemove());
+
+        const OperationResult recycleOkRes = WorktreeService::recycleWorktree(*createdWt, recycleDir, false, true, &store);
+        QVERIFY2(recycleOkRes.ok, qPrintable(recycleOkRes.message));
+        QVERIFY(!QDir(createdWt->path).exists());
+        QVERIFY(!recycleOkRes.recycledPath.isEmpty());
+        QVERIFY(QDir(recycleOkRes.recycledPath).exists());
+        QVERIFY(QFileInfo::exists(recycleOkRes.recycledPath + QStringLiteral("/.env")));
+        QCOMPARE(WorktreeService::countRecycledItems(recycleDir), 1);
+        QVERIFY(!WorktreeService::listLocalBranches(repoDir).contains(QStringLiteral("feat/sso-login")));
+        QVERIFY(store.loadWorktreeMeta(createdWt->path).note.isEmpty());
+
+        // 6. 验证扫描时排除了回收目录，不会把已回收目录重新扫出来
+        const QList<ProjectInfo> afterRecycle = RepoScanner::scanAllProjects(
+            {projectsRoot, wtBaseDir},
+            store.loadAllWorktreeMeta(),
+            store.loadAllProjectConfigs(),
+            ides,
+            {recycleDir}
+        );
+        QCOMPARE(afterRecycle.size(), 1);
+        QCOMPARE(afterRecycle.first().worktrees.size(), 1);
+        qInfo("工作树全生命周期与移入回收目录校验通过");
+    }
+
+    void testMergedBranchDetectionAndSubmoduleRecycle() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString projectsRoot = tmp.filePath(QStringLiteral("projects"));
+        const QString subRepoDir = tmp.filePath(QStringLiteral("sub-core"));
+        const QString mainRepoDir = projectsRoot + QStringLiteral("/parent-app");
+        const QString wtBaseDir = tmp.filePath(QStringLiteral("worktrees"));
+        const QString recycleDir = tmp.filePath(QStringLiteral("worktrees/_recycle"));
+
+        QVERIFY(initSampleGitRepo(subRepoDir));
+        QVERIFY(initSampleGitRepo(mainRepoDir));
+
+        // 添加本地子模块（开启 file.protocol 仅用于本地临时测试仓库）
+        QVERIFY(GitRunner::run(mainRepoDir, {
+            QStringLiteral("-c"), QStringLiteral("protocol.file.allow=always"),
+            QStringLiteral("submodule"), QStringLiteral("add"), subRepoDir, QStringLiteral("core")
+        }, 15000, false).ok);
+        QVERIFY(GitRunner::run(mainRepoDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("引入子模块")}, 10000, false).ok);
+
+        // 创建 develop 分支并在新 worktree 上提交再合入 develop
+        QVERIFY(GitRunner::run(mainRepoDir, {QStringLiteral("branch"), QStringLiteral("develop")}, 10000, false).ok);
+
+        CreateWorktreeRequest req;
+        req.repoPath = mainRepoDir;
+        req.repoName = QStringLiteral("parent-app");
+        req.worktreeBaseDir = wtBaseDir;
+        req.branchName = QStringLiteral("feat/sub-task");
+        req.baseRef = QStringLiteral("develop");
+        req.createNewBranch = true;
+        const OperationResult cr = WorktreeService::createWorktree(req, nullptr);
+        QVERIFY2(cr.ok, qPrintable(cr.message));
+
+        // 在 worktree 中初始化子模块
+        QVERIFY(GitRunner::run(cr.createdPath, {
+            QStringLiteral("-c"), QStringLiteral("protocol.file.allow=always"),
+            QStringLiteral("submodule"), QStringLiteral("update"), QStringLiteral("--init")
+        }, 15000, false).ok);
+
+        // 在 worktree 提交并合入 develop
+        QVERIFY(writeTextFile(cr.createdPath + QStringLiteral("/feature.txt"), QStringLiteral("hello\n")));
+        QVERIFY(GitRunner::run(cr.createdPath, {QStringLiteral("add"), QStringLiteral("feature.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(cr.createdPath, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("完成特性开发")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(mainRepoDir, {QStringLiteral("checkout"), QStringLiteral("develop")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(mainRepoDir, {QStringLiteral("merge"), QStringLiteral("--no-ff"), QStringLiteral("feat/sub-task"), QStringLiteral("-m"), QStringLiteral("合入develop")}, 10000, false).ok);
+
+        // 扫描验证合入目标分支标注包含 develop
+        const QList<ProjectInfo> projects = RepoScanner::scanAllProjects({projectsRoot}, {}, {}, {}, {recycleDir});
+        QCOMPARE(projects.size(), 1);
+        const WorktreeInfo *subWt = nullptr;
+        for (const auto &wtItem : projects.first().worktrees) {
+            if (!wtItem.isMainWorktree) {
+                subWt = &wtItem;
+            }
+        }
+        QVERIFY(subWt != nullptr);
+        QVERIFY(subWt->mergedSummary().contains(QStringLiteral("develop")));
+
+        // 验证子模块检测及移入回收目录（不触发 git worktree remove 子模块报错）
+        const RemovalCheckResult check = WorktreeService::inspectRemovalSafety(*subWt);
+        QVERIFY(check.submodules.contains(QStringLiteral("core")));
+        QVERIFY(check.canSafelyRemove());
+
+        const OperationResult recRes = WorktreeService::recycleWorktree(*subWt, recycleDir, false, false, nullptr);
+        QVERIFY2(recRes.ok, qPrintable(recRes.message));
+        QVERIFY(!QDir(subWt->path).exists());
+        QVERIFY(QDir(recRes.recycledPath + QStringLiteral("/core")).exists());
+        qInfo("已合入分支标注与含子模块工作树回收校验通过");
+    }
+
+    void testProjectSortByLastModifiedTime() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString projectsRoot = tmp.filePath(QStringLiteral("projects"));
+        const QString repoAlpha = projectsRoot + QStringLiteral("/alpha-repo");
+        const QString repoZeta = projectsRoot + QStringLiteral("/zeta-repo");
+        QVERIFY(initSampleGitRepo(repoAlpha));
+        QTest::qSleep(1100);
+        QVERIFY(initSampleGitRepo(repoZeta));
+
+        // 未修改前，zeta-repo 提交更新，应排在 alpha-repo 前面
+        QList<ProjectInfo> projects = RepoScanner::scanAllProjects({projectsRoot}, {}, {}, {});
+        QCOMPARE(projects.size(), 2);
+        QCOMPARE(projects.at(0).name, QStringLiteral("zeta-repo"));
+        QCOMPARE(projects.at(1).name, QStringLiteral("alpha-repo"));
+
+        // 在 alpha-repo 产生未提交修改后，alpha-repo 应立刻排到首位
+        QTest::qSleep(1100);
+        QVERIFY(writeTextFile(repoAlpha + QStringLiteral("/README.md"), QStringLiteral("# Just edited\n")));
+        projects = RepoScanner::scanAllProjects({projectsRoot}, {}, {}, {});
+        QCOMPARE(projects.size(), 2);
+        QCOMPARE(projects.at(0).name, QStringLiteral("alpha-repo"));
+        QCOMPARE(projects.at(1).name, QStringLiteral("zeta-repo"));
+        qInfo("项目按最近修改时间排序校验通过");
+    }
+
+    void testManualWorkspaceFolderGroupingAndDeduplication() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString projectsRoot = tmp.filePath(QStringLiteral("projects"));
+        const QString repoA = projectsRoot + QStringLiteral("/backend-repo");
+        const QString repoB = projectsRoot + QStringLiteral("/firmware-repo");
+        const QString wsDir = tmp.filePath(QStringLiteral("workspace-demo"));
+        QVERIFY(initSampleGitRepo(repoA));
+        QVERIFY(initSampleGitRepo(repoB));
+        QDir().mkpath(wsDir);
+
+        // 在 workspace-demo 文件夹内直接创建两个分属不同仓库的散落工作树
+        const QString wtA = wsDir + QStringLiteral("/backend-wt");
+        const QString wtB = wsDir + QStringLiteral("/firmware-wt");
+        QVERIFY(GitRunner::run(repoA, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-b"), QStringLiteral("feat/api-v2"), wtA, QStringLiteral("main")}, 15000, false).ok);
+        QVERIFY(GitRunner::run(repoB, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-b"), QStringLiteral("feat/sdk-v2"), wtB, QStringLiteral("main")}, 15000, false).ok);
+
+        // 持久化手动项目目录
+        MetadataStore store(tmp.filePath(QStringLiteral("manual.db")));
+        QVERIFY(store.init());
+        QVERIFY(store.addManualProject(wsDir));
+        const QStringList manualList = store.loadManualProjects();
+        QCOMPARE(manualList.size(), 1);
+        QCOMPARE(manualList.first(), GitRunner::canonicalPath(wsDir));
+
+        // 扫描验证：workspace-demo 归拢了两个散落工作树，且原仓库中不再重复出现这两个工作树
+        const QList<ProjectInfo> projects = RepoScanner::scanAllProjects(
+            {projectsRoot},
+            {},
+            {},
+            {},
+            {},
+            manualList
+        );
+        QCOMPARE(projects.size(), 3);
+
+        const ProjectInfo *demoWs = nullptr;
+        int totalWorktrees = 0;
+        for (const auto &p : projects) {
+            totalWorktrees += p.worktrees.size();
+            if (p.name == QStringLiteral("workspace-demo")) {
+                demoWs = &p;
+            }
+        }
+        QVERIFY(demoWs != nullptr);
+        QVERIFY(demoWs->isWorkspaceFolder);
+        QVERIFY(demoWs->isManualProject);
+        QCOMPARE(demoWs->worktrees.size(), 2);
+        // 2 个主仓库工作树 + 2 个被归拢到 workspace-demo 的工作树 = 4（严格无重复）
+        QCOMPARE(totalWorktrees, 4);
+
+        // 验证移除手动项目配置
+        QVERIFY(store.removeManualProject(wsDir));
+        QVERIFY(store.loadManualProjects().isEmpty());
+        qInfo("手动添加组合文件夹归拢散落工作树及去重校验通过");
+    }
+
+    void testAccurateMergedAndRemoteBranchBadges() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString projectsRoot = tmp.filePath(QStringLiteral("projects"));
+        const QString bareRemote = tmp.filePath(QStringLiteral("origin.git"));
+        const QString repoDir = projectsRoot + QStringLiteral("/demo-repo");
+        const QString wtBaseDir = tmp.filePath(QStringLiteral("worktrees"));
+
+        QDir().mkpath(bareRemote);
+        QVERIFY(GitRunner::run(bareRemote, {QStringLiteral("init"), QStringLiteral("--bare")}, 10000, false).ok);
+        QVERIFY(initSampleGitRepo(repoDir));
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), bareRemote}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("-b"), QStringLiteral("develop")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("develop")}, 15000, false).ok);
+
+        // 1. 两个从同一 origin/develop 切出、均未提交过的兄弟 feat 分支
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("-b"), QStringLiteral("feat/sibling")}, 10000, false).ok);
+
+        CreateWorktreeRequest reqNew;
+        reqNew.repoPath = repoDir;
+        reqNew.repoName = QStringLiteral("demo-repo");
+        reqNew.worktreeBaseDir = wtBaseDir;
+        reqNew.branchName = QStringLiteral("feat/uncommitted-task");
+        reqNew.baseRef = QStringLiteral("origin/develop");
+        reqNew.createNewBranch = true;
+        const OperationResult newRes = WorktreeService::createWorktree(reqNew, nullptr);
+        QVERIFY2(newRes.ok, qPrintable(newRes.message));
+        QVERIFY(writeTextFile(newRes.createdPath + QStringLiteral("/README.md"), QStringLiteral("# dirty edit\n")));
+
+        // 2. 真实提交并 --no-ff 合入 develop + 推送 origin/develop，同时也把 feat 分支推到远端
+        CreateWorktreeRequest reqMerged;
+        reqMerged.repoPath = repoDir;
+        reqMerged.repoName = QStringLiteral("demo-repo");
+        reqMerged.worktreeBaseDir = wtBaseDir;
+        reqMerged.branchName = QStringLiteral("feat/merged-task");
+        reqMerged.baseRef = QStringLiteral("origin/develop");
+        reqMerged.createNewBranch = true;
+        const OperationResult mergedRes = WorktreeService::createWorktree(reqMerged, nullptr);
+        QVERIFY2(mergedRes.ok, qPrintable(mergedRes.message));
+        QVERIFY(writeTextFile(mergedRes.createdPath + QStringLiteral("/done.txt"), QStringLiteral("ok\n")));
+        QVERIFY(GitRunner::run(mergedRes.createdPath, {QStringLiteral("add"), QStringLiteral("done.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(mergedRes.createdPath, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("完成任务提交")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(mergedRes.createdPath, {QStringLiteral("push"), QStringLiteral("origin"), QStringLiteral("feat/merged-task")}, 15000, false).ok);
+
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("develop")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("merge"), QStringLiteral("--no-ff"), QStringLiteral("feat/merged-task"), QStringLiteral("-m"), QStringLiteral("合并特性")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("push"), QStringLiteral("origin"), QStringLiteral("develop")}, 15000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("feat/sibling")}, 10000, false).ok);
+
+        // 扫描验证
+        const QList<ProjectInfo> projects = RepoScanner::scanAllProjects({projectsRoot}, {}, {}, {});
+        QCOMPARE(projects.size(), 1);
+
+        const WorktreeInfo *newWt = nullptr;
+        const WorktreeInfo *doneWt = nullptr;
+        for (const auto &wtItem : projects.first().worktrees) {
+            if (wtItem.branch == QStringLiteral("feat/uncommitted-task")) newWt = &wtItem;
+            if (wtItem.branch == QStringLiteral("feat/merged-task")) doneWt = &wtItem;
+        }
+        QVERIFY(newWt != nullptr);
+        QVERIFY(doneWt != nullptr);
+
+        // 未提交的兄弟分支绝不误报已合入，且标记为仅本地，且识别出基底分支为 origin/develop
+        QVERIFY(newWt->mergedIntoBranches.isEmpty());
+        QVERIFY(!newWt->hasRemoteBranch());
+        QCOMPARE(newWt->parentBaseBranch, QStringLiteral("origin/develop"));
+
+        // 真实合入的分支标注 develop (本地+远端)，且识别出同名远端分支 origin/feat/merged-task，基底分支为 origin/develop
+        QVERIFY(doneWt->mergedIntoBranches.contains(QStringLiteral("develop (本地+远端)")));
+        QVERIFY(doneWt->hasRemoteBranch());
+        QCOMPARE(doneWt->remoteBranch, QStringLiteral("origin/feat/merged-task"));
+        QCOMPARE(doneWt->parentBaseBranch, QStringLiteral("origin/develop"));
+        qInfo("精确合入检测、基底分支与本地远端分支标注校验通过");
+    }
+
+    void testIdeDetection() {
+        const QList<IdeInfo> ides = IdeLauncher::detectInstalledIdes();
+        QVERIFY(!ides.isEmpty());
+        qInfo("本机 IDE 自动识别完成，数量: %d", static_cast<int>(ides.size()));
+    }
+};
+
+QTEST_MAIN(TestWorktreeCore)
+#include "test_worktree_core.moc"
