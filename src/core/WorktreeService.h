@@ -22,6 +22,26 @@ public:
     static QStringList listLocalBranches(const QString &repoPath);
     static QStringList listRemoteBranches(const QString &repoPath);
 
+    static QList<LocalBranchInfo> listLocalBranchDetails(
+        const QString &repoPath,
+        const QString &defaultBranchHint = {}
+    );
+
+    static OperationResult deleteLocalBranches(
+        const QString &repoPath,
+        const QStringList &branchNames,
+        bool force = false,
+        const QString &defaultBranchHint = {}
+    );
+
+    static OperationResult renameLocalBranch(
+        const QString &repoPath,
+        const QString &oldName,
+        const QString &newName
+    );
+
+    static OperationResult fetchAndPrune(const QString &repoPath);
+
     static OperationResult createWorktree(
         const CreateWorktreeRequest &request,
         MetadataStore *store = nullptr

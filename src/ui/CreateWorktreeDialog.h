@@ -21,7 +21,8 @@ public:
         const QList<ProjectInfo> &projects,
         const AppSettings &settings,
         const QString &preselectedRepoPath,
-        QWidget *parent = nullptr
+        QWidget *parent = nullptr,
+        const QString &preselectedExistingBranch = {}
     );
 
     CreateWorktreeRequest buildRequest() const;

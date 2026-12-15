@@ -202,6 +202,49 @@ struct RemovalCheckResult {
     }
 };
 
+struct LocalBranchInfo {
+    QString name;
+    QString shortCommit;
+    QString fullCommit;
+    QDateTime lastCommitTime;
+    QString lastCommitSubject;
+    QString upstreamBranch;
+    bool upstreamGone = false;
+    int aheadCount = 0;
+    int behindCount = 0;
+    bool isCurrentHead = false;
+    bool isDefaultBranch = false;
+    bool isMergedToDefault = false;
+    QString boundWorktreePath;
+    bool boundToMainWorktree = false;
+    QString description;
+
+    bool isBoundToWorktree() const {
+        return !boundWorktreePath.isEmpty();
+    }
+
+    bool isProtected() const {
+        return isCurrentHead || isDefaultBranch || isBoundToWorktree();
+    }
+
+    QString protectionReason() const {
+        if (isCurrentHead) {
+            return QStringLiteral("当前主仓库检出分支");
+        }
+        if (isDefaultBranch) {
+            return QStringLiteral("默认主分支");
+        }
+        if (isBoundToWorktree()) {
+            return QStringLiteral("已绑定工作树: ") + boundWorktreePath;
+        }
+        return {};
+    }
+
+    bool isSafeCleanupCandidate() const {
+        return !isProtected() && (isMergedToDefault || upstreamGone);
+    }
+};
+
 inline QString statusLabel(const QString &statusKey) {
     if (statusKey == QStringLiteral("testing")) return QStringLiteral("待测试");
     if (statusKey == QStringLiteral("pr")) return QStringLiteral("已提PR");

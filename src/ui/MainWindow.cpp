@@ -5,6 +5,7 @@
 #include "core/MetadataStore.h"
 #include "core/RepoScanner.h"
 #include "core/WorktreeService.h"
+#include "ui/BranchManagerDialog.h"
 #include "ui/CleanConfirmDialog.h"
 #include "ui/CreateWorktreeDialog.h"
 #include "ui/SettingsDialog.h"
@@ -60,6 +61,8 @@ MainWindow::MainWindow(MetadataStore *store, QWidget *parent)
     });
     auto *newShortcut = new QShortcut(QKeySequence::New, this);
     connect(newShortcut, &QShortcut::activated, this, &MainWindow::openCreateWorktreeDialog);
+    auto *branchShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+B")), this);
+    connect(branchShortcut, &QShortcut::activated, this, [this]() { openBranchManagerDialog(); });
     auto *refreshShortcut = new QShortcut(QKeySequence::Refresh, this);
     connect(refreshShortcut, &QShortcut::activated, this, [this]() { refreshAsync(false); });
 
@@ -125,6 +128,10 @@ void MainWindow::setupUi() {
     m_projectTree->setTextElideMode(Qt::ElideRight);
     m_projectTree->setContextMenuPolicy(Qt::CustomContextMenu);
     sideLayout->addWidget(m_projectTree, 1);
+
+    m_branchManagerBtn = new QPushButton(QStringLiteral("本地分支管理"), sidebar);
+    m_branchManagerBtn->setToolTip(QStringLiteral("独立查看、筛选与批量清理各仓库的本地分支 (Cmd+B)"));
+    sideLayout->addWidget(m_branchManagerBtn);
 
     m_recycleDirBtn = new QPushButton(QStringLiteral("打开回收目录 (0)"), sidebar);
     m_recycleDirBtn->setToolTip(m_settings.recycleDir);
@@ -206,6 +213,7 @@ void MainWindow::setupUi() {
     connect(addProjBtn, &QPushButton::clicked, this, &MainWindow::handleAddManualProject);
     connect(m_projectTree, &QTreeWidget::customContextMenuRequested, this, &MainWindow::handleProjectListContextMenu);
     connect(m_openFolderBtn, &QPushButton::clicked, this, &MainWindow::handleOpenSelectedFolderInIde);
+    connect(m_branchManagerBtn, &QPushButton::clicked, this, [this]() { openBranchManagerDialog(); });
     connect(m_recycleDirBtn, &QPushButton::clicked, this, &MainWindow::handleOpenRecycleDir);
     connect(settingsBtn, &QPushButton::clicked, this, &MainWindow::openSettingsDialog);
     connect(m_refreshBtn, &QPushButton::clicked, this, [this]() { refreshAsync(false); });
@@ -795,6 +803,12 @@ void MainWindow::handleProjectListContextMenu(const QPoint &pos) {
         connect(editWtNoteAct, &QAction::triggered, this, [this, wtCopy]() {
             handleEditWorktreeNoteDialog(wtCopy);
         });
+        if (!wtCopy.repoPath.isEmpty()) {
+            QAction *branchMgrAct = menu.addAction(QStringLiteral("管理所属仓库本地分支..."));
+            connect(branchMgrAct, &QAction::triggered, this, [this, wtCopy]() {
+                openBranchManagerDialog(wtCopy.repoPath);
+            });
+        }
         menu.addSeparator();
         if (const IdeInfo *effIde = resolveEffectiveIde(projCopy)) {
             const IdeInfo ideCopy = *effIde;
@@ -824,6 +838,12 @@ void MainWindow::handleProjectListContextMenu(const QPoint &pos) {
     connect(editProjNoteAct, &QAction::triggered, this, [this, projCopy]() {
         handleEditProjectNote(projCopy);
     });
+    if (!projCopy.isWorkspaceFolder) {
+        QAction *branchMgrAct = menu.addAction(QStringLiteral("管理本地分支..."));
+        connect(branchMgrAct, &QAction::triggered, this, [this, projCopy]() {
+            openBranchManagerDialog(projCopy.mainRepoPath);
+        });
+    }
     menu.addSeparator();
 
     if (const IdeInfo *effIde = resolveEffectiveIde(projCopy)) {
@@ -982,7 +1002,7 @@ void MainWindow::handleCleanWorktree(const WorktreeInfo &info) {
     refreshAsync(false);
 }
 
-void MainWindow::openCreateWorktreeDialog() {
+QList<ProjectInfo> MainWindow::collectGitRepos(QString *preselectRepoOut) const {
     // 提取真实 Git 仓库列表（组合文件夹拆解为其内部引用的真实 Git 仓库）
     QList<ProjectInfo> gitRepos;
     QSet<QString> seenRepos;
@@ -1016,6 +1036,36 @@ void MainWindow::openCreateWorktreeDialog() {
             }
         }
     }
+
+    if (preselectRepoOut != nullptr) {
+        *preselectRepoOut = preselectRepo;
+    }
+    return gitRepos;
+}
+
+void MainWindow::openBranchManagerDialog(const QString &preselectedRepoPath) {
+    QString defaultPreselect;
+    const QList<ProjectInfo> gitRepos = collectGitRepos(&defaultPreselect);
+    if (gitRepos.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("暂无项目"), QStringLiteral("请先添加项目或在“偏好设置”中配置扫描目录。"));
+        return;
+    }
+
+    const QString targetRepo = preselectedRepoPath.trimmed().isEmpty()
+        ? defaultPreselect
+        : preselectedRepoPath.trimmed();
+
+    bringToFront();
+    BranchManagerDialog dialog(gitRepos, m_settings, m_installedIdes, m_store, targetRepo, this);
+    dialog.exec();
+    if (dialog.hasChanges()) {
+        refreshAsync(false);
+    }
+}
+
+void MainWindow::openCreateWorktreeDialog() {
+    QString preselectRepo;
+    const QList<ProjectInfo> gitRepos = collectGitRepos(&preselectRepo);
 
     if (gitRepos.isEmpty()) {
         QMessageBox::information(this, QStringLiteral("暂无项目"), QStringLiteral("请先添加项目或在“偏好设置”中配置扫描目录。"));

@@ -19,7 +19,8 @@ CreateWorktreeDialog::CreateWorktreeDialog(
     const QList<ProjectInfo> &projects,
     const AppSettings &settings,
     const QString &preselectedRepoPath,
-    QWidget *parent
+    QWidget *parent,
+    const QString &preselectedExistingBranch
 )
     : QDialog(parent), m_projects(projects), m_settings(settings) {
     setWindowTitle(QStringLiteral("新建 Worktree"));
@@ -127,6 +128,19 @@ CreateWorktreeDialog::CreateWorktreeDialog(
     if (!m_projects.isEmpty()) {
         m_projectCombo->setCurrentIndex(preIndex);
         onProjectChanged(preIndex);
+    }
+
+    const QString preBranch = preselectedExistingBranch.trimmed();
+    if (!preBranch.isEmpty()) {
+        m_existingBranchRadio->setChecked(true);
+        int branchIdx = m_existingBranchCombo->findText(preBranch);
+        if (branchIdx < 0) {
+            m_existingBranchCombo->addItem(preBranch);
+            branchIdx = m_existingBranchCombo->findText(preBranch);
+        }
+        if (branchIdx >= 0) {
+            m_existingBranchCombo->setCurrentIndex(branchIdx);
+        }
     }
     onBranchModeChanged();
 }

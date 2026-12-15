@@ -30,6 +30,7 @@ public:
 
     void refreshAsync(bool silent = false);
     void openCreateWorktreeDialog();
+    void openBranchManagerDialog(const QString &preselectedRepoPath = {});
     void openSettingsDialog();
     void bringToFront();
     void prepareToQuit();
@@ -77,6 +78,7 @@ private:
     void handleEditWorktreeNoteDialog(const WorktreeInfo &worktree);
     void handleOpenSelectedFolderInIde();
     const IdeInfo *resolveEffectiveIde(const ProjectInfo &project) const;
+    QList<ProjectInfo> collectGitRepos(QString *preselectRepoOut = nullptr) const;
 
     MetadataStore *m_store = nullptr;
     AppSettings m_settings;
@@ -101,6 +103,7 @@ private:
     QLabel *m_projectIdeLabel = nullptr;
     QComboBox *m_projectIdeCombo = nullptr;
     QPushButton *m_openFolderBtn = nullptr;
+    QPushButton *m_branchManagerBtn = nullptr;
     QPushButton *m_recycleDirBtn = nullptr;
     QPushButton *m_refreshBtn = nullptr;
     QWidget *m_cardContainer = nullptr;

@@ -453,6 +453,138 @@ private slots:
         qInfo("精确合入检测、基底分支与本地远端分支标注校验通过");
     }
 
+    void testLocalBranchManagement() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString remoteDir = tmp.filePath(QStringLiteral("origin.git"));
+        QDir().mkpath(remoteDir);
+        QVERIFY(GitRunner::run(remoteDir, {QStringLiteral("init"), QStringLiteral("--bare")}, 10000, false).ok);
+
+        const QString repoDir = tmp.filePath(QStringLiteral("branch-demo"));
+        const QString wtBaseDir = tmp.filePath(QStringLiteral("worktrees"));
+        QVERIFY(initSampleGitRepo(repoDir));
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), remoteDir}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("main")}, 15000, false).ok);
+
+        // 1. 已合入主分支且未绑定工作树的分支
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("-b"), QStringLiteral("feat/merged-local")}, 10000, false).ok);
+        QVERIFY(writeTextFile(repoDir + QStringLiteral("/merged.txt"), QStringLiteral("merged\n")));
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("add"), QStringLiteral("merged.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("合入主分支提交")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("main")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("merge"), QStringLiteral("--no-ff"), QStringLiteral("feat/merged-local"), QStringLiteral("-m"), QStringLiteral("合并本地分支")}, 10000, false).ok);
+
+        // 2. 未合入且带备注的本地分支
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("-b"), QStringLiteral("feat/unmerged-local")}, 10000, false).ok);
+        QVERIFY(writeTextFile(repoDir + QStringLiteral("/wip.txt"), QStringLiteral("wip\n")));
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("add"), QStringLiteral("wip.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("未合入提交")}, 10000, false).ok);
+        QVERIFY(WorktreeService::updateBranchDescription(repoDir, QStringLiteral("feat/unmerged-local"), QStringLiteral("未合入功能备注")));
+
+        // 3. 远端已删除（gone）的本地分支
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("-b"), QStringLiteral("feat/gone-local"), QStringLiteral("main")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("feat/gone-local")}, 15000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("main")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(remoteDir, {QStringLiteral("branch"), QStringLiteral("-D"), QStringLiteral("feat/gone-local")}, 10000, false).ok);
+        const OperationResult pruneRes = WorktreeService::fetchAndPrune(repoDir);
+        QVERIFY2(pruneRes.ok, qPrintable(pruneRes.message));
+
+        // 4. 已绑定工作树的本地分支
+        CreateWorktreeRequest req;
+        req.repoPath = repoDir;
+        req.repoName = QStringLiteral("branch-demo");
+        req.worktreeBaseDir = wtBaseDir;
+        req.branchName = QStringLiteral("feat/bound-wt");
+        req.baseRef = QStringLiteral("main");
+        req.createNewBranch = true;
+        const OperationResult wtRes = WorktreeService::createWorktree(req, nullptr);
+        QVERIFY2(wtRes.ok, qPrintable(wtRes.message));
+
+        // 校验列表详情
+        const QList<LocalBranchInfo> details = WorktreeService::listLocalBranchDetails(repoDir, QStringLiteral("main"));
+        QHash<QString, LocalBranchInfo> byName;
+        for (const auto &b : details) {
+            byName.insert(b.name, b);
+        }
+
+        QVERIFY(byName.contains(QStringLiteral("main")));
+        QVERIFY(byName[QStringLiteral("main")].isDefaultBranch);
+        QVERIFY(byName[QStringLiteral("main")].isCurrentHead);
+        QVERIFY(byName[QStringLiteral("main")].isProtected());
+
+        QVERIFY(byName.contains(QStringLiteral("feat/bound-wt")));
+        QVERIFY(byName[QStringLiteral("feat/bound-wt")].isBoundToWorktree());
+        QVERIFY(byName[QStringLiteral("feat/bound-wt")].isProtected());
+
+        QVERIFY(byName.contains(QStringLiteral("feat/merged-local")));
+        QVERIFY(byName[QStringLiteral("feat/merged-local")].isMergedToDefault);
+        QVERIFY(!byName[QStringLiteral("feat/merged-local")].isProtected());
+        QVERIFY(byName[QStringLiteral("feat/merged-local")].isSafeCleanupCandidate());
+
+        QVERIFY(byName.contains(QStringLiteral("feat/unmerged-local")));
+        QVERIFY(!byName[QStringLiteral("feat/unmerged-local")].isMergedToDefault);
+        QCOMPARE(byName[QStringLiteral("feat/unmerged-local")].description, QStringLiteral("未合入功能备注"));
+
+        QVERIFY(byName.contains(QStringLiteral("feat/gone-local")));
+        QVERIFY(byName[QStringLiteral("feat/gone-local")].upstreamGone);
+        QVERIFY(byName[QStringLiteral("feat/gone-local")].isSafeCleanupCandidate());
+
+        // 受保护分支禁止删除（即便 force=true）
+        const OperationResult protDel = WorktreeService::deleteLocalBranches(
+            repoDir,
+            {QStringLiteral("main"), QStringLiteral("feat/bound-wt")},
+            true,
+            QStringLiteral("main")
+        );
+        QVERIFY(!protDel.ok);
+
+        // 未合入分支在安全删除 (-d) 下应被拒绝
+        const OperationResult unmergedSafeDel = WorktreeService::deleteLocalBranches(
+            repoDir,
+            {QStringLiteral("feat/unmerged-local")},
+            false,
+            QStringLiteral("main")
+        );
+        QVERIFY(!unmergedSafeDel.ok);
+
+        // 已合入分支在安全删除 (-d) 下应成功删除
+        const OperationResult mergedSafeDel = WorktreeService::deleteLocalBranches(
+            repoDir,
+            {QStringLiteral("feat/merged-local")},
+            false,
+            QStringLiteral("main")
+        );
+        QVERIFY2(mergedSafeDel.ok, qPrintable(mergedSafeDel.message));
+        QVERIFY(!WorktreeService::listLocalBranches(repoDir).contains(QStringLiteral("feat/merged-local")));
+
+        // 重命名校验：非法名与重名拒绝，合法名成功
+        QVERIFY(!WorktreeService::renameLocalBranch(repoDir, QStringLiteral("feat/unmerged-local"), QStringLiteral("bad name..")).ok);
+        QVERIFY(!WorktreeService::renameLocalBranch(repoDir, QStringLiteral("feat/unmerged-local"), QStringLiteral("main")).ok);
+        const OperationResult renameRes = WorktreeService::renameLocalBranch(
+            repoDir,
+            QStringLiteral("feat/unmerged-local"),
+            QStringLiteral("feat/renamed-local")
+        );
+        QVERIFY2(renameRes.ok, qPrintable(renameRes.message));
+        QVERIFY(WorktreeService::listLocalBranches(repoDir).contains(QStringLiteral("feat/renamed-local")));
+
+        // 强制批量删除 (-D) 未合入分支与远端已删分支
+        const OperationResult forceDel = WorktreeService::deleteLocalBranches(
+            repoDir,
+            {QStringLiteral("feat/renamed-local"), QStringLiteral("feat/gone-local")},
+            true,
+            QStringLiteral("main")
+        );
+        QVERIFY2(forceDel.ok, qPrintable(forceDel.message));
+        const QStringList remain = WorktreeService::listLocalBranches(repoDir);
+        QVERIFY(!remain.contains(QStringLiteral("feat/renamed-local")));
+        QVERIFY(!remain.contains(QStringLiteral("feat/gone-local")));
+        QVERIFY(remain.contains(QStringLiteral("main")));
+        QVERIFY(remain.contains(QStringLiteral("feat/bound-wt")));
+        qInfo("本地分支管理查询、保护、重命名与批量删除校验通过");
+    }
+
     void testIdeDetection() {
         const QList<IdeInfo> ides = IdeLauncher::detectInstalledIdes();
         QVERIFY(!ides.isEmpty());

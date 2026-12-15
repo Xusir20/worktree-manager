@@ -8,9 +8,12 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+
+#include <algorithm>
 
 namespace wt {
 
@@ -58,6 +61,72 @@ QStringList syncIgnoredFiles(
     }
 
     return warnings;
+}
+
+QString detectRepoDefaultBranch(const QString &repoPath, const QString &hint) {
+    const QString trimmedHint = hint.trimmed();
+    if (!trimmedHint.isEmpty()) {
+        return trimmedHint;
+    }
+
+    const auto sym = GitRunner::run(repoPath, {
+        QStringLiteral("symbolic-ref"),
+        QStringLiteral("--short"),
+        QStringLiteral("refs/remotes/origin/HEAD")
+    });
+    if (sym.ok) {
+        QString name = sym.stdoutText.trimmed();
+        if (name.startsWith(QStringLiteral("origin/"))) {
+            name = name.mid(7);
+        }
+        if (!name.isEmpty()) {
+            return name;
+        }
+    }
+
+    for (const QString &candidate : {QStringLiteral("main"), QStringLiteral("master"), QStringLiteral("develop")}) {
+        const auto verify = GitRunner::run(repoPath, {
+            QStringLiteral("show-ref"),
+            QStringLiteral("--verify"),
+            QStringLiteral("--quiet"),
+            QStringLiteral("refs/heads/") + candidate
+        });
+        if (verify.ok) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+QHash<QString, QString> loadBranchDescriptions(const QString &repoPath) {
+    QHash<QString, QString> descriptions;
+    const auto res = GitRunner::run(repoPath, {
+        QStringLiteral("config"),
+        QStringLiteral("--null"),
+        QStringLiteral("--get-regexp"),
+        QStringLiteral(R"(^branch\..*\.description$)")
+    });
+    if (!res.ok) {
+        return descriptions;
+    }
+
+    const QString prefix = QStringLiteral("branch.");
+    const QString suffix = QStringLiteral(".description");
+    const QStringList entries = res.stdoutText.split(QChar(0), Qt::SkipEmptyParts);
+    for (const QString &entry : entries) {
+        const int nl = entry.indexOf(QLatin1Char('\n'));
+        if (nl <= 0) {
+            continue;
+        }
+        const QString key = entry.left(nl);
+        const QString val = entry.mid(nl + 1).trimmed();
+        if (key.startsWith(prefix) && key.endsWith(suffix)
+            && key.size() > prefix.size() + suffix.size()) {
+            const QString branchName = key.mid(prefix.size(), key.size() - prefix.size() - suffix.size());
+            descriptions.insert(branchName, val);
+        }
+    }
+    return descriptions;
 }
 
 } // namespace
@@ -140,6 +209,329 @@ QStringList WorktreeService::listBranches(const QString &repoPath, bool includeR
         }
     }
     return branches;
+}
+
+QList<LocalBranchInfo> WorktreeService::listLocalBranchDetails(
+    const QString &repoPath,
+    const QString &defaultBranchHint
+) {
+    QList<LocalBranchInfo> branches;
+    if (repoPath.trimmed().isEmpty() || !QDir(repoPath).exists()) {
+        return branches;
+    }
+
+    const QString defaultBranch = detectRepoDefaultBranch(repoPath, defaultBranchHint);
+
+    // 1. 映射所有已绑定到 Worktree 的分支
+    struct BoundInfo {
+        QString path;
+        bool isMain = false;
+    };
+    QHash<QString, BoundInfo> boundMap;
+    const auto wtRes = GitRunner::run(repoPath, {
+        QStringLiteral("worktree"),
+        QStringLiteral("list"),
+        QStringLiteral("--porcelain")
+    });
+    if (wtRes.ok) {
+        const QString repoName = QFileInfo(repoPath).fileName();
+        const QList<WorktreeInfo> wts = RepoScanner::parseWorktreeListPorcelain(wtRes.stdoutText, repoName);
+        for (const auto &wt : wts) {
+            if (!wt.isDetached && !wt.isBare && !wt.branch.isEmpty()) {
+                boundMap.insert(wt.branch, {wt.path, wt.isMainWorktree});
+            }
+        }
+    }
+
+    // 2. 识别已合入默认分支（本地默认分支或远端默认分支）的分支集合
+    QSet<QString> mergedSet;
+    if (!defaultBranch.isEmpty()) {
+        QStringList baseRefs;
+        const QString localBase = QStringLiteral("refs/heads/") + defaultBranch;
+        if (GitRunner::run(repoPath, {QStringLiteral("show-ref"), QStringLiteral("--verify"), QStringLiteral("--quiet"), localBase}).ok) {
+            baseRefs.append(localBase);
+        }
+        const QString remoteBase = QStringLiteral("refs/remotes/origin/") + defaultBranch;
+        if (GitRunner::run(repoPath, {QStringLiteral("show-ref"), QStringLiteral("--verify"), QStringLiteral("--quiet"), remoteBase}).ok) {
+            baseRefs.append(remoteBase);
+        }
+        for (const QString &baseRef : baseRefs) {
+            const auto mergedRes = GitRunner::run(repoPath, {
+                QStringLiteral("for-each-ref"),
+                QStringLiteral("--merged=") + baseRef,
+                QStringLiteral("--format=%(refname:short)"),
+                QStringLiteral("refs/heads")
+            });
+            if (mergedRes.ok) {
+                for (const QString &line : mergedRes.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                    const QString b = line.trimmed();
+                    if (!b.isEmpty()) {
+                        mergedSet.insert(b);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 收集现有远端分支集合，用于与语言无关地判断上游是否已删除
+    const QStringList remoteList = listRemoteBranches(repoPath);
+    const QSet<QString> remoteSet(remoteList.begin(), remoteList.end());
+
+    // 4. 批量读取分支备注
+    const QHash<QString, QString> descriptions = loadBranchDescriptions(repoPath);
+
+    // 5. 批量读取所有本地分支元数据
+    const auto refRes = GitRunner::run(repoPath, {
+        QStringLiteral("for-each-ref"),
+        QStringLiteral("--format=%(refname:short)%1f%(objectname:short)%1f%(objectname)%1f%(committerdate:unix)%1f%(upstream:short)%1f%(upstream:track)%1f%(HEAD)%1f%(contents:subject)"),
+        QStringLiteral("refs/heads")
+    });
+    if (!refRes.ok) {
+        return branches;
+    }
+
+    QSet<QString> localSet;
+    const QStringList rawLines = refRes.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : rawLines) {
+        const QStringList cols = line.split(QChar(0x1f));
+        if (!cols.isEmpty() && !cols.at(0).trimmed().isEmpty()) {
+            localSet.insert(cols.at(0).trimmed());
+        }
+    }
+
+    static const QRegularExpression aheadRe(QStringLiteral(R"((?:ahead|领先)\s+(\d+))"), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression behindRe(QStringLiteral(R"((?:behind|落后)\s+(\d+))"), QRegularExpression::CaseInsensitiveOption);
+
+    for (const QString &line : rawLines) {
+        const QStringList cols = line.split(QChar(0x1f));
+        if (cols.size() < 8) {
+            continue;
+        }
+        LocalBranchInfo info;
+        info.name = cols.at(0).trimmed();
+        if (info.name.isEmpty()) {
+            continue;
+        }
+        info.shortCommit = cols.at(1).trimmed();
+        info.fullCommit = cols.at(2).trimmed();
+        bool okTs = false;
+        const qint64 ts = cols.at(3).trimmed().toLongLong(&okTs);
+        if (okTs && ts > 0) {
+            info.lastCommitTime = QDateTime::fromSecsSinceEpoch(ts);
+        }
+        info.upstreamBranch = cols.at(4).trimmed();
+        const QString track = cols.at(5).trimmed();
+        info.isCurrentHead = (cols.at(6).trimmed() == QStringLiteral("*"));
+        info.lastCommitSubject = cols.mid(7).join(QChar(0x1f)).trimmed();
+
+        if (!info.upstreamBranch.isEmpty()) {
+            const bool existsAsRef = remoteSet.contains(info.upstreamBranch) || localSet.contains(info.upstreamBranch);
+            const bool trackSaysGone = track.contains(QStringLiteral("gone"), Qt::CaseInsensitive)
+                || track.contains(QStringLiteral("丢失"));
+            info.upstreamGone = !existsAsRef || trackSaysGone;
+
+            if (!info.upstreamGone && !track.isEmpty()) {
+                const auto aMatch = aheadRe.match(track);
+                if (aMatch.hasMatch()) {
+                    info.aheadCount = aMatch.captured(1).toInt();
+                }
+                const auto bMatch = behindRe.match(track);
+                if (bMatch.hasMatch()) {
+                    info.behindCount = bMatch.captured(1).toInt();
+                }
+                if (!aMatch.hasMatch() && !bMatch.hasMatch()) {
+                    const auto lrRes = GitRunner::run(repoPath, {
+                        QStringLiteral("rev-list"),
+                        QStringLiteral("--left-right"),
+                        QStringLiteral("--count"),
+                        info.upstreamBranch + QStringLiteral("...") + info.name
+                    });
+                    if (lrRes.ok) {
+                        const QStringList counts = lrRes.stdoutText.trimmed().split(QRegularExpression(QStringLiteral(R"(\s+)")), Qt::SkipEmptyParts);
+                        if (counts.size() == 2) {
+                            info.behindCount = counts.at(0).toInt();
+                            info.aheadCount = counts.at(1).toInt();
+                        }
+                    }
+                }
+            }
+        }
+
+        info.isDefaultBranch = (!defaultBranch.isEmpty() && info.name == defaultBranch);
+        info.isMergedToDefault = (!info.isDefaultBranch && mergedSet.contains(info.name));
+
+        const auto boundIt = boundMap.constFind(info.name);
+        if (boundIt != boundMap.constEnd()) {
+            info.boundWorktreePath = boundIt.value().path;
+            info.boundToMainWorktree = boundIt.value().isMain;
+        }
+        info.description = descriptions.value(info.name);
+        branches.append(info);
+    }
+
+    std::sort(branches.begin(), branches.end(), [](const LocalBranchInfo &a, const LocalBranchInfo &b) {
+        if (a.isDefaultBranch != b.isDefaultBranch) return a.isDefaultBranch;
+        if (a.isCurrentHead != b.isCurrentHead) return a.isCurrentHead;
+        if (a.isBoundToWorktree() != b.isBoundToWorktree()) return a.isBoundToWorktree();
+        if (a.lastCommitTime != b.lastCommitTime) return a.lastCommitTime > b.lastCommitTime;
+        return a.name.toLower() < b.name.toLower();
+    });
+
+    return branches;
+}
+
+OperationResult WorktreeService::deleteLocalBranches(
+    const QString &repoPath,
+    const QStringList &branchNames,
+    bool force,
+    const QString &defaultBranchHint
+) {
+    OperationResult result;
+    if (repoPath.trimmed().isEmpty() || !QDir(repoPath).exists()) {
+        result.message = QStringLiteral("项目仓库路径不存在");
+        return result;
+    }
+    if (branchNames.isEmpty()) {
+        result.message = QStringLiteral("未选择需要删除的本地分支");
+        return result;
+    }
+
+    const QList<LocalBranchInfo> details = listLocalBranchDetails(repoPath, defaultBranchHint);
+    QHash<QString, LocalBranchInfo> infoMap;
+    for (const auto &item : details) {
+        infoMap.insert(item.name, item);
+    }
+
+    int deletedCount = 0;
+    QStringList failures;
+    const QString flag = force ? QStringLiteral("-D") : QStringLiteral("-d");
+
+    QSet<QString> seen;
+    for (const QString &rawName : branchNames) {
+        const QString name = rawName.trimmed();
+        if (name.isEmpty() || seen.contains(name)) {
+            continue;
+        }
+        seen.insert(name);
+
+        const auto it = infoMap.constFind(name);
+        if (it == infoMap.constEnd()) {
+            failures.append(QStringLiteral("%1: 本地分支不存在").arg(name));
+            continue;
+        }
+        if (it->isProtected()) {
+            failures.append(QStringLiteral("%1: 受保护分支，禁止删除（%2）").arg(name, it->protectionReason()));
+            continue;
+        }
+
+        const auto delRes = GitRunner::run(
+            repoPath,
+            {QStringLiteral("branch"), flag, name},
+            15000,
+            false
+        );
+        if (delRes.ok) {
+            ++deletedCount;
+        } else {
+            failures.append(QStringLiteral("%1: %2").arg(name, delRes.errorSummary()));
+        }
+    }
+
+    if (deletedCount == 0) {
+        result.ok = false;
+        result.message = failures.isEmpty()
+            ? QStringLiteral("未删除任何本地分支")
+            : failures.join(QLatin1Char('\n'));
+        result.warnings = failures;
+        return result;
+    }
+
+    result.ok = true;
+    result.warnings = failures;
+    if (failures.isEmpty()) {
+        result.message = QStringLiteral("已成功删除 %1 个本地分支").arg(deletedCount);
+    } else {
+        result.message = QStringLiteral("已删除 %1 个本地分支，%2 个失败或跳过").arg(deletedCount).arg(failures.size());
+    }
+    return result;
+}
+
+OperationResult WorktreeService::renameLocalBranch(
+    const QString &repoPath,
+    const QString &oldName,
+    const QString &newName
+) {
+    OperationResult result;
+    if (repoPath.trimmed().isEmpty() || !QDir(repoPath).exists()) {
+        result.message = QStringLiteral("项目仓库路径不存在");
+        return result;
+    }
+
+    const QString src = oldName.trimmed();
+    const QString dst = newName.trimmed();
+    if (src.isEmpty() || dst.isEmpty()) {
+        result.message = QStringLiteral("分支名称不能为空");
+        return result;
+    }
+    if (src == dst) {
+        result.message = QStringLiteral("新分支名与原分支名相同");
+        return result;
+    }
+
+    const auto checkFmt = GitRunner::run(repoPath, {
+        QStringLiteral("check-ref-format"),
+        QStringLiteral("--branch"),
+        dst
+    });
+    if (!checkFmt.ok) {
+        result.message = QStringLiteral("新分支名格式不合法: ") + dst;
+        return result;
+    }
+
+    const auto existCheck = GitRunner::run(repoPath, {
+        QStringLiteral("show-ref"),
+        QStringLiteral("--verify"),
+        QStringLiteral("--quiet"),
+        QStringLiteral("refs/heads/") + dst
+    });
+    if (existCheck.ok) {
+        result.message = QStringLiteral("目标分支名已存在: ") + dst;
+        return result;
+    }
+
+    const auto renameRes = GitRunner::run(
+        repoPath,
+        {QStringLiteral("branch"), QStringLiteral("-m"), src, dst},
+        15000,
+        false
+    );
+    if (!renameRes.ok) {
+        result.message = QStringLiteral("重命名分支失败: ") + renameRes.errorSummary();
+        return result;
+    }
+
+    result.ok = true;
+    result.message = QStringLiteral("已将分支 %1 重命名为 %2").arg(src, dst);
+    return result;
+}
+
+OperationResult WorktreeService::fetchAndPrune(const QString &repoPath) {
+    OperationResult result;
+    if (repoPath.trimmed().isEmpty() || !QDir(repoPath).exists()) {
+        result.message = QStringLiteral("项目仓库路径不存在");
+        return result;
+    }
+    const auto res = GitRunner::run(
+        repoPath,
+        {QStringLiteral("fetch"), QStringLiteral("--all"), QStringLiteral("--prune")},
+        60000,
+        false
+    );
+    result.ok = res.ok;
+    result.message = res.ok
+        ? QStringLiteral("已同步远端并清理失效的远端跟踪分支")
+        : QStringLiteral("执行 git fetch --all --prune 失败: ") + res.errorSummary();
+    return result;
 }
 
 OperationResult WorktreeService::createWorktree(const CreateWorktreeRequest &request, MetadataStore *store) {

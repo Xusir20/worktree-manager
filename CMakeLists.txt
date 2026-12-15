@@ -63,6 +63,8 @@ if(BUILD_GUI)
         src/ui/QuickSwitcherPopup.cpp
         src/ui/CreateWorktreeDialog.h
         src/ui/CreateWorktreeDialog.cpp
+        src/ui/BranchManagerDialog.h
+        src/ui/BranchManagerDialog.cpp
         src/ui/CleanConfirmDialog.h
         src/ui/CleanConfirmDialog.cpp
         src/ui/SettingsDialog.h

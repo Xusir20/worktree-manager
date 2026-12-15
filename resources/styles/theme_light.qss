@@ -330,3 +330,33 @@ QMenu::item:selected {
     background-color: #2563eb;
     color: #ffffff;
 }
+
+/* Branch Manager Table */
+QTableWidget#BranchTable {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    selection-background-color: #eff6ff;
+    selection-color: #111827;
+    outline: none;
+}
+
+QTableWidget#BranchTable::item {
+    border-bottom: 1px solid #f1f5f9;
+    padding: 4px 8px;
+}
+
+QTableWidget#BranchTable::item:selected {
+    background-color: #eff6ff;
+    color: #111827;
+}
+
+QTableWidget#BranchTable QHeaderView::section {
+    background-color: #f8fafc;
+    color: #475569;
+    font-weight: 600;
+    font-size: 12px;
+    padding: 7px 8px;
+    border: none;
+    border-bottom: 1px solid #e2e8f0;
+}
