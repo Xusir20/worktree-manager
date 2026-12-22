@@ -77,6 +77,7 @@ private:
     void handleEditProjectNote(const ProjectInfo &project);
     void handleEditWorktreeNoteDialog(const WorktreeInfo &worktree);
     void handleOpenSelectedFolderInIde();
+    void openProjectInIde(const ProjectInfo &project, const IdeInfo &ide);
     const IdeInfo *resolveEffectiveIde(const ProjectInfo &project) const;
     QList<ProjectInfo> collectGitRepos(QString *preselectRepoOut = nullptr) const;
 

@@ -1,10 +1,20 @@
 #include "core/IdeLauncher.h"
 
+#include "core/GitRunner.h"
+
 #include <QDir>
 #include <QFileIconProvider>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMetaObject>
+#include <QPointer>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QSet>
+#include <QThread>
+#include <QtConcurrent>
 
 namespace wt {
 
@@ -30,7 +40,8 @@ QList<KnownIdeSpec> knownIdeSpecs() {
         {"qtcreator", "Qt Creator", {QStringLiteral("Qt Creator.app")}},
         {"xcode", "Xcode", {QStringLiteral("Xcode.app")}},
         {"opencode", "OpenCode", {QStringLiteral("OpenCode.app")}},
-        {"zcode", "ZCode", {QStringLiteral("ZCode.app")}}
+        {"zcode", "ZCode", {QStringLiteral("ZCode.app")}},
+        {"orca", "Orca", {QStringLiteral("Orca.app")}}
     };
 }
 
@@ -72,6 +83,221 @@ bool hasFileWithSuffix(const QString &dirPath, const QString &suffix) {
     QDir dir(dirPath);
     const QStringList matches = dir.entryList({QStringLiteral("*") + suffix}, QDir::Files);
     return !matches.isEmpty();
+}
+
+QString normalizeComparablePath(const QString &path) {
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    if (QFileInfo::exists(trimmed)) {
+        return GitRunner::canonicalPath(trimmed);
+    }
+    return QDir::cleanPath(trimmed);
+}
+
+struct OrcaCliResult {
+    bool ok = false;
+    int exitCode = -1;
+    bool timedOut = false;
+    QByteArray stdoutBytes;
+    QString stderrText;
+    QJsonObject json;
+};
+
+OrcaCliResult runOrcaCli(const QString &cliPath, const QStringList &args, int timeoutMs = 15000) {
+    OrcaCliResult res;
+    QProcess proc;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    const QString currentPath = env.value(QStringLiteral("PATH"));
+    QStringList pathParts = currentPath.split(QLatin1Char(':'), Qt::SkipEmptyParts);
+    for (const QString &extra : {QStringLiteral("/opt/homebrew/bin"), QStringLiteral("/usr/local/bin")}) {
+        if (!pathParts.contains(extra)) {
+            pathParts.append(extra);
+        }
+    }
+    env.insert(QStringLiteral("PATH"), pathParts.join(QLatin1Char(':')));
+    proc.setProcessEnvironment(env);
+
+    proc.start(cliPath, args);
+    if (!proc.waitForStarted(5000)) {
+        res.stderrText = QStringLiteral("无法启动 Orca CLI: ") + proc.errorString();
+        return res;
+    }
+
+    if (!proc.waitForFinished(timeoutMs)) {
+        proc.kill();
+        proc.waitForFinished(1000);
+        res.timedOut = true;
+        res.stderrText = QStringLiteral("Orca CLI 命令执行超时");
+        return res;
+    }
+
+    res.exitCode = proc.exitCode();
+    res.stdoutBytes = proc.readAllStandardOutput();
+    res.stderrText = QString::fromUtf8(proc.readAllStandardError());
+
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(res.stdoutBytes, &parseErr);
+    if (parseErr.error == QJsonParseError::NoError && doc.isObject()) {
+        res.json = doc.object();
+    }
+
+    const bool jsonExplicitlyFailed = res.json.contains(QStringLiteral("ok"))
+        && res.json.value(QStringLiteral("ok")).isBool()
+        && !res.json.value(QStringLiteral("ok")).toBool();
+    res.ok = (proc.exitStatus() == QProcess::NormalExit && res.exitCode == 0 && !jsonExplicitlyFailed);
+    return res;
+}
+
+void focusOrcaMainWindow(const QString &cliPath, const QString &appPath) {
+    const OrcaCliResult focusRes = runOrcaCli(
+        cliPath,
+        {QStringLiteral("window"), QStringLiteral("focus"), QStringLiteral("main"), QStringLiteral("--json")},
+        8000
+    );
+    if (!focusRes.ok && !appPath.isEmpty()) {
+        QProcess::startDetached(QStringLiteral("/usr/bin/open"), {QStringLiteral("-a"), appPath});
+    }
+}
+
+IdeOpenResult openInOrca(const IdeInfo &ide, const QString &dirPath, const IdeOpenOptions &options) {
+    IdeOpenResult out;
+    const QString cliPath = IdeLauncher::findOrcaCliPath(ide.appPath);
+    if (cliPath.isEmpty()) {
+        out.errorMessage = QStringLiteral("未找到 Orca CLI 可执行文件，请确认 Orca.app 安装完整");
+        return out;
+    }
+
+    const QString canonicalDir = GitRunner::canonicalPath(dirPath);
+
+    // 1. 确保 Orca 桌面应用与运行时已就绪
+    const OrcaCliResult statusRes = runOrcaCli(cliPath, {QStringLiteral("status"), QStringLiteral("--json")}, 8000);
+    const QJsonObject statusResult = statusRes.json.value(QStringLiteral("result")).toObject();
+    const bool appRunning = statusResult.value(QStringLiteral("app")).toObject().value(QStringLiteral("running")).toBool(false);
+    const bool runtimeReachable = statusResult.value(QStringLiteral("runtime")).toObject().value(QStringLiteral("reachable")).toBool(false);
+    if (!statusRes.ok || !appRunning || !runtimeReachable) {
+        const OrcaCliResult openRes = runOrcaCli(cliPath, {QStringLiteral("open"), QStringLiteral("--json")}, 25000);
+        if (!openRes.ok) {
+            const QString detail = IdeLauncher::extractOrcaErrorMessage(openRes.stdoutBytes, openRes.stderrText);
+            out.errorMessage = QStringLiteral("启动 Orca 失败") + (detail.isEmpty() ? QString() : QStringLiteral(": ") + detail);
+            return out;
+        }
+    }
+
+    // 2. 识别目标类型（Git Worktree 或 多仓库工作空间文件夹）
+    const OrcaTargetKind targetKind = IdeLauncher::resolveOrcaTargetKind(canonicalDir, options);
+    const bool isGitTarget = (targetKind == OrcaTargetKind::GitWorktree);
+    const QString repoTargetPath = isGitTarget
+        ? IdeLauncher::resolveGitMainRepoRoot(canonicalDir, options.repoPath)
+        : canonicalDir;
+    const QString kindArg = isGitTarget ? QStringLiteral("git") : QStringLiteral("folder");
+
+    // 3. 检查是否已在 Orca 注册，未注册则自动导入
+    const OrcaCliResult repoListRes = runOrcaCli(
+        cliPath,
+        {QStringLiteral("repo"), QStringLiteral("list"), QStringLiteral("--json")},
+        10000
+    );
+    const bool alreadyRegistered = repoListRes.ok
+        && IdeLauncher::isPathRegisteredInOrcaRepoListJson(repoListRes.stdoutBytes, repoTargetPath);
+
+    if (!alreadyRegistered) {
+        const OrcaCliResult addRes = runOrcaCli(
+            cliPath,
+            {QStringLiteral("repo"), QStringLiteral("add"), QStringLiteral("--path"), repoTargetPath,
+             QStringLiteral("--kind"), kindArg, QStringLiteral("--json")},
+            15000
+        );
+        if (!addRes.ok) {
+            const QString detail = IdeLauncher::extractOrcaErrorMessage(addRes.stdoutBytes, addRes.stderrText);
+            out.errorMessage = QStringLiteral("向 Orca 导入项目失败") + (detail.isEmpty() ? QString() : QStringLiteral(": ") + detail);
+            return out;
+        }
+    }
+
+    // 尝试取消侧栏隐藏（若未隐藏则静默忽略）
+    runOrcaCli(
+        cliPath,
+        {QStringLiteral("repo"), QStringLiteral("unhide"), QStringLiteral("--repo"),
+         QStringLiteral("path:") + repoTargetPath, QStringLiteral("--json")},
+        8000
+    );
+
+    if (!isGitTarget) {
+        focusOrcaMainWindow(cliPath, ide.appPath);
+        const QString folderName = QFileInfo(canonicalDir).fileName();
+        out.ok = true;
+        out.message = alreadyRegistered
+            ? QStringLiteral("已聚焦 Orca 主窗口，请在左侧栏点击「%1」进入工作空间").arg(folderName)
+            : QStringLiteral("已导入「%1」到 Orca 并聚焦主窗口，请在左侧栏点击进入").arg(folderName);
+        return out;
+    }
+
+    // 对 Git 仓库开启外部 Worktree 可见性，确保 WorktreeManager 创建的 Worktree 在 Orca 中可见
+    runOrcaCli(
+        cliPath,
+        {QStringLiteral("repo"), QStringLiteral("set"), QStringLiteral("--repo"),
+         QStringLiteral("path:") + repoTargetPath, QStringLiteral("--external-worktree-visibility"),
+         QStringLiteral("show"), QStringLiteral("--json")},
+        10000
+    );
+
+    // 4. 激活目标 Worktree（刚导入仓库时等待 Orca 索引同步，最多重试 3 次）
+    QString lastActivateErr;
+    bool activated = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const OrcaCliResult actRes = runOrcaCli(
+            cliPath,
+            {QStringLiteral("worktree"), QStringLiteral("activate"), QStringLiteral("--worktree"),
+             QStringLiteral("path:") + canonicalDir, QStringLiteral("--json")},
+            15000
+        );
+        if (actRes.ok) {
+            activated = true;
+            break;
+        }
+        lastActivateErr = IdeLauncher::extractOrcaErrorMessage(actRes.stdoutBytes, actRes.stderrText);
+
+        // 尝试按 worktree list 返回的精确 id 激活
+        const OrcaCliResult wtListRes = runOrcaCli(
+            cliPath,
+            {QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--repo"),
+             QStringLiteral("path:") + repoTargetPath, QStringLiteral("--json")},
+            10000
+        );
+        if (wtListRes.ok) {
+            const QString wtId = IdeLauncher::findOrcaWorktreeIdInListJson(wtListRes.stdoutBytes, canonicalDir);
+            if (!wtId.isEmpty()) {
+                const OrcaCliResult actByIdRes = runOrcaCli(
+                    cliPath,
+                    {QStringLiteral("worktree"), QStringLiteral("activate"), QStringLiteral("--worktree"),
+                     QStringLiteral("id:") + wtId, QStringLiteral("--json")},
+                    15000
+                );
+                if (actByIdRes.ok) {
+                    activated = true;
+                    break;
+                }
+                lastActivateErr = IdeLauncher::extractOrcaErrorMessage(actByIdRes.stdoutBytes, actByIdRes.stderrText);
+            }
+        }
+
+        if (attempt < 2) {
+            QThread::msleep(400);
+        }
+    }
+
+    if (!activated) {
+        out.errorMessage = QStringLiteral("在 Orca 中激活工作树失败")
+            + (lastActivateErr.isEmpty() ? QString() : QStringLiteral(": ") + lastActivateErr);
+        return out;
+    }
+
+    focusOrcaMainWindow(cliPath, ide.appPath);
+    out.ok = true;
+    out.message = QStringLiteral("已在 Orca 中打开并聚焦工作树");
+    return out;
 }
 
 } // namespace
@@ -143,28 +369,221 @@ const IdeInfo *IdeLauncher::findIdeById(const QList<IdeInfo> &ides, const QStrin
     return nullptr;
 }
 
-bool IdeLauncher::openInIde(const IdeInfo &ide, const QString &dirPath, QString *errorMessage) {
-    if (!QFileInfo::exists(dirPath)) {
-        if (errorMessage) {
-            *errorMessage = QStringLiteral("目录不存在: ") + dirPath;
+bool IdeLauncher::requiresAsyncOpen(const IdeInfo &ide) {
+    return ide.id == QStringLiteral("orca");
+}
+
+QString IdeLauncher::findOrcaCliPath(const QString &appPath) {
+    QStringList candidates;
+    if (!appPath.trimmed().isEmpty()) {
+        candidates.append(QDir(appPath).filePath(QStringLiteral("Contents/Resources/bin/orca")));
+    }
+    candidates.append(QStringLiteral("/Applications/Orca.app/Contents/Resources/bin/orca"));
+    candidates.append(QDir::homePath() + QStringLiteral("/Applications/Orca.app/Contents/Resources/bin/orca"));
+    candidates.append(QDir::homePath() + QStringLiteral("/.local/bin/orca"));
+    candidates.append(QStringLiteral("/opt/homebrew/bin/orca"));
+    candidates.append(QStringLiteral("/usr/local/bin/orca"));
+
+    for (const QString &candidate : candidates) {
+        const QFileInfo fi(candidate);
+        if (fi.exists() && fi.isExecutable()) {
+            return candidate;
         }
+    }
+    return {};
+}
+
+OrcaTargetKind IdeLauncher::resolveOrcaTargetKind(const QString &dirPath, const IdeOpenOptions &options) {
+    if (options.isWorkspaceFolder) {
+        return OrcaTargetKind::FolderWorkspace;
+    }
+    if (QFileInfo::exists(QDir(dirPath).filePath(QStringLiteral(".git")))) {
+        return OrcaTargetKind::GitWorktree;
+    }
+    return OrcaTargetKind::FolderWorkspace;
+}
+
+QString IdeLauncher::resolveGitMainRepoRoot(const QString &dirPath, const QString &hintRepoPath) {
+    if (!hintRepoPath.trimmed().isEmpty() && QFileInfo::exists(hintRepoPath)) {
+        return GitRunner::canonicalPath(hintRepoPath);
+    }
+    const GitCommandResult res = GitRunner::run(
+        dirPath,
+        {QStringLiteral("rev-parse"), QStringLiteral("--path-format=absolute"), QStringLiteral("--git-common-dir")},
+        8000,
+        true
+    );
+    if (res.ok) {
+        const QString commonDir = res.stdoutText.trimmed();
+        const QFileInfo fi(commonDir);
+        if (fi.fileName() == QStringLiteral(".git")) {
+            return GitRunner::canonicalPath(fi.absolutePath());
+        }
+    }
+    return GitRunner::canonicalPath(dirPath);
+}
+
+bool IdeLauncher::isPathRegisteredInOrcaRepoListJson(
+    const QByteArray &jsonData,
+    const QString &targetPath,
+    QString *matchedKindOut
+) {
+    const QString normalizedTarget = normalizeComparablePath(targetPath);
+    if (normalizedTarget.isEmpty()) {
         return false;
     }
-    if (!QFileInfo::exists(ide.appPath)) {
-        if (errorMessage) {
-            *errorMessage = QStringLiteral("未找到 IDE 应用: ") + ide.appPath;
-        }
+
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonData, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
         return false;
+    }
+
+    const QJsonArray repos = doc.object().value(QStringLiteral("result")).toObject().value(QStringLiteral("repos")).toArray();
+    for (const QJsonValue &val : repos) {
+        const QJsonObject repoObj = val.toObject();
+        const QString repoPath = normalizeComparablePath(repoObj.value(QStringLiteral("path")).toString());
+        if (repoPath == normalizedTarget) {
+            if (matchedKindOut != nullptr) {
+                *matchedKindOut = repoObj.value(QStringLiteral("kind")).toString();
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+QString IdeLauncher::findOrcaWorktreeIdInListJson(const QByteArray &jsonData, const QString &targetPath) {
+    const QString normalizedTarget = normalizeComparablePath(targetPath);
+    if (normalizedTarget.isEmpty()) {
+        return {};
+    }
+
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonData, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return {};
+    }
+
+    const QJsonArray worktrees = doc.object().value(QStringLiteral("result")).toObject().value(QStringLiteral("worktrees")).toArray();
+    for (const QJsonValue &val : worktrees) {
+        const QJsonObject wtObj = val.toObject();
+        const QString wtPath = normalizeComparablePath(wtObj.value(QStringLiteral("path")).toString());
+        if (wtPath == normalizedTarget) {
+            return wtObj.value(QStringLiteral("id")).toString();
+        }
+    }
+    return {};
+}
+
+QString IdeLauncher::extractOrcaErrorMessage(const QByteArray &stdoutData, const QString &stderrText) {
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(stdoutData, &parseErr);
+    if (parseErr.error == QJsonParseError::NoError && doc.isObject()) {
+        const QJsonObject root = doc.object();
+        const QJsonValue errVal = root.value(QStringLiteral("error"));
+        if (errVal.isObject()) {
+            const QString msg = errVal.toObject().value(QStringLiteral("message")).toString().trimmed();
+            if (!msg.isEmpty()) {
+                return msg;
+            }
+        } else if (errVal.isString()) {
+            const QString msg = errVal.toString().trimmed();
+            if (!msg.isEmpty()) {
+                return msg;
+            }
+        }
+        const QString rootMsg = root.value(QStringLiteral("message")).toString().trimmed();
+        if (!rootMsg.isEmpty()) {
+            return rootMsg;
+        }
+    }
+
+    const QString errTrimmed = stderrText.trimmed();
+    if (!errTrimmed.isEmpty()) {
+        return errTrimmed;
+    }
+    return QString::fromUtf8(stdoutData).trimmed();
+}
+
+IdeOpenResult IdeLauncher::openInIdeDetailed(
+    const IdeInfo &ide,
+    const QString &dirPath,
+    const IdeOpenOptions &options
+) {
+    IdeOpenResult out;
+    if (!QFileInfo::exists(dirPath)) {
+        out.errorMessage = QStringLiteral("目录不存在: ") + dirPath;
+        return out;
+    }
+    if (!QFileInfo::exists(ide.appPath)) {
+        out.errorMessage = QStringLiteral("未找到 IDE 应用: ") + ide.appPath;
+        return out;
+    }
+
+    if (ide.id == QStringLiteral("orca")) {
+        return openInOrca(ide, dirPath, options);
     }
 
     const bool started = QProcess::startDetached(
         QStringLiteral("/usr/bin/open"),
         {QStringLiteral("-a"), ide.appPath, dirPath}
     );
-    if (!started && errorMessage) {
-        *errorMessage = QStringLiteral("启动 IDE 失败: ") + ide.name;
+    if (!started) {
+        out.errorMessage = QStringLiteral("启动 IDE 失败: ") + ide.name;
+        return out;
     }
-    return started;
+    out.ok = true;
+    return out;
+}
+
+bool IdeLauncher::openInIde(
+    const IdeInfo &ide,
+    const QString &dirPath,
+    QString *errorMessage,
+    const IdeOpenOptions &options
+) {
+    const IdeOpenResult res = openInIdeDetailed(ide, dirPath, options);
+    if (!res.ok && errorMessage != nullptr) {
+        *errorMessage = res.errorMessage;
+    }
+    return res.ok;
+}
+
+void IdeLauncher::openInIdeAsync(
+    QObject *context,
+    const IdeInfo &ide,
+    const QString &dirPath,
+    const IdeOpenOptions &options,
+    std::function<void(const IdeOpenResult &)> callback
+) {
+    if (!requiresAsyncOpen(ide)) {
+        const IdeOpenResult res = openInIdeDetailed(ide, dirPath, options);
+        if (callback) {
+            callback(res);
+        }
+        return;
+    }
+
+    QPointer<QObject> guard(context);
+    (void)QtConcurrent::run([guard, ide, dirPath, options, cb = std::move(callback)]() mutable {
+        const IdeOpenResult res = IdeLauncher::openInIdeDetailed(ide, dirPath, options);
+        if (!cb) {
+            return;
+        }
+        if (guard.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            guard.data(),
+            [guard, res, cb = std::move(cb)]() mutable {
+                if (!guard.isNull() && cb) {
+                    cb(res);
+                }
+            },
+            Qt::QueuedConnection
+        );
+    });
 }
 
 bool IdeLauncher::openInTerminal(const QString &dirPath, QString *errorMessage) {

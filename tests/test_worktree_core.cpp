@@ -588,7 +588,91 @@ private slots:
     void testIdeDetection() {
         const QList<IdeInfo> ides = IdeLauncher::detectInstalledIdes();
         QVERIFY(!ides.isEmpty());
+        if (QFileInfo::exists(QStringLiteral("/Applications/Orca.app"))) {
+            const IdeInfo *orcaIde = IdeLauncher::findIdeById(ides, QStringLiteral("orca"));
+            QVERIFY(orcaIde != nullptr);
+            QVERIFY(IdeLauncher::requiresAsyncOpen(*orcaIde));
+            QVERIFY(!IdeLauncher::findOrcaCliPath(orcaIde->appPath).isEmpty());
+        }
         qInfo("本机 IDE 自动识别完成，数量: %d", static_cast<int>(ides.size()));
+    }
+
+    void testOrcaLauncherHelpers() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString repoDir = tmp.filePath(QStringLiteral("demo-repo"));
+        QVERIFY(initSampleGitRepo(repoDir));
+
+        const QString wtDir = tmp.filePath(QStringLiteral("wt-feat-orca"));
+        const GitCommandResult addWt = GitRunner::run(
+            repoDir,
+            {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-b"), QStringLiteral("feat/orca"), wtDir},
+            15000,
+            false
+        );
+        QVERIFY2(addWt.ok, qPrintable(addWt.errorSummary()));
+
+        const QString workspaceDir = tmp.filePath(QStringLiteral("multi-workspace"));
+        QDir().mkpath(workspaceDir);
+
+        // 异步标记与语言推断校验
+        IdeInfo orcaIde;
+        orcaIde.id = QStringLiteral("orca");
+        orcaIde.name = QStringLiteral("Orca");
+        IdeInfo pycharmIde;
+        pycharmIde.id = QStringLiteral("pycharm");
+        pycharmIde.name = QStringLiteral("PyCharm");
+        QVERIFY(IdeLauncher::requiresAsyncOpen(orcaIde));
+        QVERIFY(!IdeLauncher::requiresAsyncOpen(pycharmIde));
+        QCOMPARE(IdeLauncher::inferIdeForRepo(repoDir, {orcaIde, pycharmIde}), QStringLiteral("pycharm"));
+
+        // 目标类型判定校验
+        QCOMPARE(IdeLauncher::resolveOrcaTargetKind(repoDir), OrcaTargetKind::GitWorktree);
+        QCOMPARE(IdeLauncher::resolveOrcaTargetKind(wtDir), OrcaTargetKind::GitWorktree);
+        QCOMPARE(IdeLauncher::resolveOrcaTargetKind(workspaceDir), OrcaTargetKind::FolderWorkspace);
+
+        IdeOpenOptions forceFolderOpts;
+        forceFolderOpts.isWorkspaceFolder = true;
+        QCOMPARE(IdeLauncher::resolveOrcaTargetKind(repoDir, forceFolderOpts), OrcaTargetKind::FolderWorkspace);
+
+        // Git Worktree 推导主仓库根目录校验
+        QCOMPARE(IdeLauncher::resolveGitMainRepoRoot(wtDir), GitRunner::canonicalPath(repoDir));
+        QCOMPARE(IdeLauncher::resolveGitMainRepoRoot(wtDir, repoDir), GitRunner::canonicalPath(repoDir));
+
+        // Orca JSON 解析校验
+        const QString canonicalRepo = GitRunner::canonicalPath(repoDir);
+        const QString canonicalWt = GitRunner::canonicalPath(wtDir);
+        const QString canonicalWorkspace = GitRunner::canonicalPath(workspaceDir);
+        const QByteArray repoListJson = QStringLiteral(
+            R"({"ok":true,"result":{"repos":[{"id":"r1","path":"%1","kind":"git"},{"id":"r2","path":"%2","kind":"folder"}]}})"
+        ).arg(canonicalRepo, canonicalWorkspace).toUtf8();
+
+        QString matchedKind;
+        QVERIFY(IdeLauncher::isPathRegisteredInOrcaRepoListJson(repoListJson, repoDir, &matchedKind));
+        QCOMPARE(matchedKind, QStringLiteral("git"));
+        QVERIFY(IdeLauncher::isPathRegisteredInOrcaRepoListJson(repoListJson, workspaceDir, &matchedKind));
+        QCOMPARE(matchedKind, QStringLiteral("folder"));
+        QVERIFY(!IdeLauncher::isPathRegisteredInOrcaRepoListJson(repoListJson, tmp.filePath(QStringLiteral("not-added"))));
+
+        const QByteArray wtListJson = QStringLiteral(
+            R"({"ok":true,"result":{"worktrees":[{"id":"r1::%1","path":"%1","branch":"feat/orca"}]}})"
+        ).arg(canonicalWt).toUtf8();
+        QCOMPARE(IdeLauncher::findOrcaWorktreeIdInListJson(wtListJson, wtDir), QStringLiteral("r1::") + canonicalWt);
+        QVERIFY(IdeLauncher::findOrcaWorktreeIdInListJson(wtListJson, workspaceDir).isEmpty());
+
+        QCOMPARE(
+            IdeLauncher::extractOrcaErrorMessage(
+                R"({"ok":false,"error":{"message":"工作树不存在"}})",
+                QString()
+            ),
+            QStringLiteral("工作树不存在")
+        );
+        QCOMPARE(
+            IdeLauncher::extractOrcaErrorMessage(QByteArray(), QStringLiteral("命令行执行失败")),
+            QStringLiteral("命令行执行失败")
+        );
+        qInfo("Orca 启动器辅助解析与目标判定校验通过");
     }
 };
 

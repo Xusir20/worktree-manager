@@ -781,7 +781,21 @@ void BranchManagerDialog::handleCreateWorktreeFromBranch(const LocalBranchInfo &
             ide = &m_installedIdes.first();
         }
         if (ide != nullptr) {
-            IdeLauncher::openInIde(*ide, res.createdPath);
+            IdeOpenOptions options;
+            options.repoPath = req.repoPath;
+            options.isWorkspaceFolder = false;
+            const IdeInfo ideCopy = *ide;
+            IdeLauncher::openInIdeAsync(
+                this,
+                ideCopy,
+                res.createdPath,
+                options,
+                [this](const IdeOpenResult &openRes) {
+                    if (!openRes.ok) {
+                        QMessageBox::warning(this, QStringLiteral("打开 IDE 失败"), openRes.errorMessage);
+                    }
+                }
+            );
         }
     }
 

@@ -657,15 +657,33 @@ void MainWindow::rebuildCards() {
 }
 
 void MainWindow::handleOpenInIde(const WorktreeInfo &worktree, const IdeInfo &ide) {
-    QString err;
-    if (!IdeLauncher::openInIde(ide, worktree.path, &err)) {
-        QMessageBox::warning(this, QStringLiteral("打开 IDE 失败"), err);
-        return;
+    IdeOpenOptions options;
+    options.repoPath = worktree.repoPath;
+    options.isWorkspaceFolder = false;
+
+    if (IdeLauncher::requiresAsyncOpen(ide)) {
+        statusBar()->showMessage(
+            QStringLiteral("正在通过 %1 打开 %2 / %3...").arg(ide.name, worktree.repoName, worktree.branch)
+        );
     }
-    m_store->touchWorktreeOpened(worktree.path);
-    statusBar()->showMessage(
-        QStringLiteral("已通过 %1 打开 %2 / %3").arg(ide.name, worktree.repoName, worktree.branch),
-        4000
+
+    IdeLauncher::openInIdeAsync(
+        this,
+        ide,
+        worktree.path,
+        options,
+        [this, worktree, ide](const IdeOpenResult &res) {
+            if (!res.ok) {
+                statusBar()->clearMessage();
+                QMessageBox::warning(this, QStringLiteral("打开 IDE 失败"), res.errorMessage);
+                return;
+            }
+            m_store->touchWorktreeOpened(worktree.path);
+            const QString msg = !res.message.isEmpty()
+                ? QStringLiteral("%1：%2 / %3").arg(res.message, worktree.repoName, worktree.branch)
+                : QStringLiteral("已通过 %1 打开 %2 / %3").arg(ide.name, worktree.repoName, worktree.branch);
+            statusBar()->showMessage(msg, 5000);
+        }
     );
 }
 
@@ -739,6 +757,36 @@ void MainWindow::handleAddManualProject() {
     refreshAsync(false);
 }
 
+void MainWindow::openProjectInIde(const ProjectInfo &project, const IdeInfo &ide) {
+    IdeOpenOptions options;
+    options.repoPath = project.isWorkspaceFolder ? QString() : project.mainRepoPath;
+    options.isWorkspaceFolder = project.isWorkspaceFolder;
+
+    if (IdeLauncher::requiresAsyncOpen(ide)) {
+        statusBar()->showMessage(
+            QStringLiteral("正在通过 %1 打开文件夹 %2...").arg(ide.name, project.name)
+        );
+    }
+
+    IdeLauncher::openInIdeAsync(
+        this,
+        ide,
+        project.mainRepoPath,
+        options,
+        [this, project, ide](const IdeOpenResult &res) {
+            if (!res.ok) {
+                statusBar()->clearMessage();
+                QMessageBox::warning(this, QStringLiteral("打开 IDE 失败"), res.errorMessage);
+                return;
+            }
+            const QString msg = !res.message.isEmpty()
+                ? res.message
+                : QStringLiteral("已通过 %1 打开文件夹 %2").arg(ide.name, project.name);
+            statusBar()->showMessage(msg, 6000);
+        }
+    );
+}
+
 void MainWindow::handleOpenSelectedFolderInIde() {
     if ((m_navMode != NavMode::Project && m_navMode != NavMode::Worktree) || m_selectedRepoPath.isEmpty()) {
         return;
@@ -750,15 +798,7 @@ void MainWindow::handleOpenSelectedFolderInIde() {
                 QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("未检测到可用的 IDE"));
                 return;
             }
-            QString err;
-            if (!IdeLauncher::openInIde(*ide, p.mainRepoPath, &err)) {
-                QMessageBox::warning(this, QStringLiteral("打开 IDE 失败"), err);
-            } else {
-                statusBar()->showMessage(
-                    QStringLiteral("已通过 %1 打开文件夹 %2").arg(ide->name, p.name),
-                    4000
-                );
-            }
+            openProjectInIde(p, *ide);
             return;
         }
     }
@@ -820,6 +860,16 @@ void MainWindow::handleProjectListContextMenu(const QPoint &pos) {
                 handleOpenInIde(wtCopy, ideCopy);
             });
         }
+        if (m_installedIdes.size() > 1) {
+            QMenu *otherIdeMenu = menu.addMenu(QStringLiteral("其他 IDE 打开该工作树"));
+            for (const auto &ideItem : m_installedIdes) {
+                const IdeInfo ideCopy = ideItem;
+                QAction *act = otherIdeMenu->addAction(ideCopy.icon, ideCopy.name);
+                connect(act, &QAction::triggered, this, [this, wtCopy, ideCopy]() {
+                    handleOpenInIde(wtCopy, ideCopy);
+                });
+            }
+        }
         QAction *termAct = menu.addAction(QStringLiteral("在终端中打开"));
         connect(termAct, &QAction::triggered, this, [this, wtCopy]() {
             handleOpenTerminal(wtCopy);
@@ -853,11 +903,18 @@ void MainWindow::handleProjectListContextMenu(const QPoint &pos) {
             QStringLiteral("在 %1 打开文件夹").arg(ideCopy.name)
         );
         connect(openIdeAct, &QAction::triggered, this, [this, projCopy, ideCopy]() {
-            QString err;
-            if (!IdeLauncher::openInIde(ideCopy, projCopy.mainRepoPath, &err)) {
-                QMessageBox::warning(this, QStringLiteral("打开 IDE 失败"), err);
-            }
+            openProjectInIde(projCopy, ideCopy);
         });
+    }
+    if (m_installedIdes.size() > 1) {
+        QMenu *otherIdeMenu = menu.addMenu(QStringLiteral("其他 IDE 打开文件夹"));
+        for (const auto &ideItem : m_installedIdes) {
+            const IdeInfo ideCopy = ideItem;
+            QAction *act = otherIdeMenu->addAction(ideCopy.icon, ideCopy.name);
+            connect(act, &QAction::triggered, this, [this, projCopy, ideCopy]() {
+                openProjectInIde(projCopy, ideCopy);
+            });
+        }
     }
 
     QAction *finderAct = menu.addAction(QStringLiteral("在 Finder 中打开"));
@@ -1103,7 +1160,32 @@ void MainWindow::openCreateWorktreeDialog() {
             ide = &m_installedIdes.first();
         }
         if (ide != nullptr) {
-            IdeLauncher::openInIde(*ide, res.createdPath);
+            IdeOpenOptions options;
+            options.repoPath = req.repoPath;
+            options.isWorkspaceFolder = false;
+            const IdeInfo ideCopy = *ide;
+            if (IdeLauncher::requiresAsyncOpen(ideCopy)) {
+                statusBar()->showMessage(
+                    QStringLiteral("正在通过 %1 打开新建工作树 %2...").arg(ideCopy.name, req.branchName)
+                );
+            }
+            IdeLauncher::openInIdeAsync(
+                this,
+                ideCopy,
+                res.createdPath,
+                options,
+                [this, ideCopy, req](const IdeOpenResult &openRes) {
+                    if (!openRes.ok) {
+                        statusBar()->clearMessage();
+                        QMessageBox::warning(this, QStringLiteral("打开 IDE 失败"), openRes.errorMessage);
+                        return;
+                    }
+                    const QString msg = !openRes.message.isEmpty()
+                        ? QStringLiteral("%1：%2 / %3").arg(openRes.message, req.repoName, req.branchName)
+                        : QStringLiteral("已通过 %1 打开 %2 / %3").arg(ideCopy.name, req.repoName, req.branchName);
+                    statusBar()->showMessage(msg, 5000);
+                }
+            );
         }
     }
 
