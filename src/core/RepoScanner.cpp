@@ -248,75 +248,7 @@ const QSet<QString> &getFirstParentCommits(
     return cache.insert(refName, commits).value();
 }
 
-bool branchHeadCreatedByCommit(
-    const QString &repoPath,
-    const QString &branchName,
-    const QString &fullHeadSha
-) {
-    if (branchName.isEmpty() || fullHeadSha.isEmpty()) {
-        return false;
-    }
-    const auto res = GitRunner::run(repoPath, {
-        QStringLiteral("reflog"),
-        QStringLiteral("show"),
-        QStringLiteral("-n"),
-        QStringLiteral("1"),
-        QStringLiteral("--format=%H%x1f%gs"),
-        QStringLiteral("refs/heads/") + branchName
-    });
-    if (!res.ok) {
-        return false;
-    }
-    const QString trimmed = res.stdoutText.trimmed();
-    const int sep = trimmed.indexOf(QLatin1Char('\x1f'));
-    if (sep <= 0) {
-        return false;
-    }
-    const QString sha = trimmed.left(sep).trimmed();
-    const QString action = trimmed.mid(sep + 1).trimmed().toLower();
-    if (sha != fullHeadSha) {
-        return false;
-    }
-    return action.startsWith(QStringLiteral("commit"))
-        || action.startsWith(QStringLiteral("cherry-pick"))
-        || action.startsWith(QStringLiteral("rebase"))
-        || action.startsWith(QStringLiteral("pull"));
-}
-
-bool isMergedIntoTargetRef(
-    const QString &repoPath,
-    const WorktreeInfo &wt,
-    const QString &targetRef,
-    QHash<QString, QSet<QString>> &firstParentCache,
-    bool headCreatedByCommit
-) {
-    if (targetRef.isEmpty() || wt.fullHeadCommit.isEmpty()) {
-        return false;
-    }
-    if (!wt.isDetached && (targetRef == wt.branch || targetRef == QStringLiteral("origin/") + wt.branch)) {
-        return false;
-    }
-
-    const auto ancRes = GitRunner::run(repoPath, {
-        QStringLiteral("merge-base"),
-        QStringLiteral("--is-ancestor"),
-        wt.fullHeadCommit,
-        targetRef
-    });
-    if (!ancRes.ok) {
-        return false;
-    }
-
-    // 若不在目标分支的 first-parent 主线上，说明是通过 merge commit / PR 侧链真实合入的
-    const QSet<QString> &firstParents = getFirstParentCommits(repoPath, targetRef, firstParentCache);
-    if (!firstParents.contains(wt.fullHeadCommit)) {
-        return true;
-    }
-
-    // 若在 first-parent 主线上：仅当本分支当前 HEAD 确实是本分支提交出来的（Fast-Forward 合并）才判为已合入
-    // 刚切出来未提交或 reset 到基线的分支绝不误报
-    return !wt.isDetached && headCreatedByCommit;
-}
+// 保留空位：分支 HEAD 来源判定已提取为 RepoScanner::inspectBranchHeadProvenance 供多处复用
 
 bool isCoreTrunkBranch(const QString &branchName) {
     return branchName == QStringLiteral("main")
@@ -459,21 +391,75 @@ QStringList findMergedTargetBranches(
         return {};
     }
 
-    const bool headByCommit = !wt.isDetached
-        && branchHeadCreatedByCommit(repoPath, wt.branch, wt.fullHeadCommit);
+    RepoScanner::BranchHeadProvenance provenance;
+    if (!wt.isDetached) {
+        provenance = RepoScanner::inspectBranchHeadProvenance(repoPath, wt.branch, wt.fullHeadCommit);
+        // 停留在初始切出基线或刚被 reset/checkout/空 rebase 到基线的分支绝不误判为已合入
+        if (provenance.staysAtCreatedBase || provenance.latestIsResetOrCheckout) {
+            return {};
+        }
+    }
+
+    auto isAncestorOfRef = [&](const QString &targetRef) -> bool {
+        if (targetRef.isEmpty()) {
+            return false;
+        }
+        if (!wt.isDetached && (targetRef == wt.branch || targetRef == QStringLiteral("origin/") + wt.branch)) {
+            return false;
+        }
+        return GitRunner::run(repoPath, {
+            QStringLiteral("merge-base"),
+            QStringLiteral("--is-ancestor"),
+            wt.fullHeadCommit,
+            targetRef
+        }).ok;
+    };
+
+    struct AncestorMatch {
+        int groupIndex = -1;
+        bool inLocal = false;
+        bool inRemote = false;
+    };
+
+    QList<AncestorMatch> matches;
+    QStringList ancestorRefs;
+    for (int i = 0; i < integrationGroups.size(); ++i) {
+        const auto &g = integrationGroups.at(i);
+        const bool inLocal = isAncestorOfRef(g.localRef);
+        const bool inRemote = isAncestorOfRef(g.remoteRef);
+        if (inLocal || inRemote) {
+            matches.append({i, inLocal, inRemote});
+            if (inLocal) ancestorRefs.append(g.localRef);
+            if (inRemote) ancestorRefs.append(g.remoteRef);
+        }
+    }
+    if (matches.isEmpty()) {
+        return {};
+    }
+
+    // 若当前 HEAD 位于“任意”集成分支的 first-parent 主线上（如从 release/* 切出，而该 release/* 曾被合并到 develop），
+    // 则不能仅凭其在另一条分支的非 first-parent 侧链就判为已合入，必须证明该提交确实是本分支提交出来的（Fast-Forward 合并）。
+    bool onAnyIntegrationFirstParent = false;
+    for (const QString &ref : ancestorRefs) {
+        const QSet<QString> &firstParents = getFirstParentCommits(repoPath, ref, firstParentCache);
+        if (firstParents.contains(wt.fullHeadCommit)) {
+            onAnyIntegrationFirstParent = true;
+            break;
+        }
+    }
+
+    if (onAnyIntegrationFirstParent && (wt.isDetached || !provenance.headCreatedByBranchCommit)) {
+        return {};
+    }
 
     QStringList results;
-    for (const auto &g : integrationGroups) {
-        const bool inLocal = !g.localRef.isEmpty()
-            && isMergedIntoTargetRef(repoPath, wt, g.localRef, firstParentCache, headByCommit);
-        const bool inRemote = !g.remoteRef.isEmpty()
-            && isMergedIntoTargetRef(repoPath, wt, g.remoteRef, firstParentCache, headByCommit);
-
-        if (inLocal && inRemote) {
+    for (const auto &m : matches) {
+        const auto &g = integrationGroups.at(m.groupIndex);
+        if (m.inLocal && m.inRemote) {
             results.append(g.baseName + QStringLiteral(" (本地+远端)"));
-        } else if (inRemote) {
+        } else if (m.inRemote) {
             results.append(g.remoteRef + QStringLiteral(" (远端)"));
-        } else if (inLocal) {
+        } else if (m.inLocal) {
             results.append(g.baseName + QStringLiteral(" (本地)"));
         }
     }
@@ -617,6 +603,93 @@ void enrichWorktreeGitStatus(WorktreeInfo &wt) {
 }
 
 } // namespace
+
+RepoScanner::BranchHeadProvenance RepoScanner::inspectBranchHeadProvenance(
+    const QString &repoPath,
+    const QString &branchName,
+    const QString &fullHeadSha
+) {
+    BranchHeadProvenance out;
+    if (branchName.isEmpty() || fullHeadSha.isEmpty()) {
+        return out;
+    }
+
+    const auto res = GitRunner::run(repoPath, {
+        QStringLiteral("reflog"),
+        QStringLiteral("show"),
+        QStringLiteral("--format=%H%x1f%gs"),
+        QStringLiteral("refs/heads/") + branchName
+    });
+    if (!res.ok) {
+        return out;
+    }
+
+    const QStringList lines = res.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    if (lines.isEmpty()) {
+        return out;
+    }
+    out.hasReflog = true;
+
+    auto parseEntry = [](const QString &raw, QString &shaOut, QString &actionOut) -> bool {
+        const QString trimmed = raw.trimmed();
+        const int sep = trimmed.indexOf(QLatin1Char('\x1f'));
+        if (sep <= 0) {
+            return false;
+        }
+        shaOut = trimmed.left(sep).trimmed();
+        actionOut = trimmed.mid(sep + 1).trimmed().toLower();
+        return !shaOut.isEmpty();
+    };
+
+    QString oldestSha;
+    QString oldestAction;
+    if (parseEntry(lines.last(), oldestSha, oldestAction)) {
+        const bool isSingleInitialCommit = (lines.size() == 1 && oldestAction.startsWith(QStringLiteral("commit (initial)")));
+        if (!isSingleInitialCommit && oldestSha == fullHeadSha) {
+            out.staysAtCreatedBase = true;
+        }
+    }
+
+    QString latestSha;
+    QString latestAction;
+    if (!parseEntry(lines.first(), latestSha, latestAction) || latestSha != fullHeadSha) {
+        return out;
+    }
+
+    if (latestAction.startsWith(QStringLiteral("reset:"))
+        || latestAction.startsWith(QStringLiteral("checkout:"))
+        || latestAction.startsWith(QStringLiteral("branch:"))) {
+        out.latestIsResetOrCheckout = true;
+        return out;
+    }
+
+    if (latestAction.startsWith(QStringLiteral("commit"))
+        || latestAction.startsWith(QStringLiteral("cherry-pick"))) {
+        out.headCreatedByBranchCommit = !out.staysAtCreatedBase;
+        return out;
+    }
+
+    if (latestAction.startsWith(QStringLiteral("rebase"))) {
+        if (latestAction.startsWith(QStringLiteral("rebase (start)"))
+            || latestAction.startsWith(QStringLiteral("rebase (abort)"))) {
+            out.latestIsResetOrCheckout = true;
+            return out;
+        }
+        static const QRegularExpression ontoRe(QStringLiteral(R"(\bonto\s+([0-9a-f]{7,40})\b)"));
+        const QRegularExpressionMatch m = ontoRe.match(latestAction);
+        if (m.hasMatch()) {
+            const QString ontoSha = m.captured(1);
+            if (fullHeadSha.startsWith(ontoSha, Qt::CaseInsensitive)) {
+                out.latestIsResetOrCheckout = true;
+                return out;
+            }
+        }
+        out.headCreatedByBranchCommit = !out.staysAtCreatedBase;
+        return out;
+    }
+
+    return out;
+}
 
 QStringList RepoScanner::discoverRepoRoots(
     const QStringList &scanRoots,

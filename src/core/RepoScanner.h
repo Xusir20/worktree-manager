@@ -11,6 +11,19 @@ namespace wt {
 
 class RepoScanner {
 public:
+    struct BranchHeadProvenance {
+        bool hasReflog = false;
+        bool staysAtCreatedBase = false;
+        bool latestIsResetOrCheckout = false;
+        bool headCreatedByBranchCommit = false;
+    };
+
+    static BranchHeadProvenance inspectBranchHeadProvenance(
+        const QString &repoPath,
+        const QString &branchName,
+        const QString &fullHeadSha
+    );
+
     static QStringList discoverRepoRoots(
         const QStringList &scanRoots,
         int maxDepth = 3,

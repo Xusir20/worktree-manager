@@ -674,6 +674,132 @@ private slots:
         );
         qInfo("Orca 启动器辅助解析与目标判定校验通过");
     }
+
+    void testMergedDetectionNoFalsePositives() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString remoteDir = tmp.filePath(QStringLiteral("origin.git"));
+        QDir().mkpath(remoteDir);
+        QVERIFY(GitRunner::run(remoteDir, {QStringLiteral("init"), QStringLiteral("--bare")}, 10000, false).ok);
+
+        const QString projectsRoot = tmp.filePath(QStringLiteral("projects"));
+        const QString repoDir = projectsRoot + QStringLiteral("/mb-demo");
+        const QString wtBaseDir = tmp.filePath(QStringLiteral("worktrees"));
+        QVERIFY(initSampleGitRepo(repoDir));
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), remoteDir}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("main")}, 15000, false).ok);
+
+        // 构造 release/v0.5.9 与 develop，并将 release/v0.5.9 通过 --no-ff 合入 develop（复现跨集成分支侧链场景）
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("-b"), QStringLiteral("develop")}, 10000, false).ok);
+        QVERIFY(writeTextFile(repoDir + QStringLiteral("/dev1.txt"), QStringLiteral("dev1\n")));
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("add"), QStringLiteral("dev1.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("develop 提交 1")}, 10000, false).ok);
+
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("-b"), QStringLiteral("release/v0.5.9"), QStringLiteral("main")}, 10000, false).ok);
+        QVERIFY(writeTextFile(repoDir + QStringLiteral("/rel.txt"), QStringLiteral("v0.5.9\n")));
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("add"), QStringLiteral("rel.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("发布分支提交")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("release/v0.5.9")}, 15000, false).ok);
+
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("develop")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("merge"), QStringLiteral("--no-ff"), QStringLiteral("release/v0.5.9"), QStringLiteral("-m"), QStringLiteral("合入 release/v0.5.9 到 develop")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("develop")}, 15000, false).ok);
+
+        // 场景 1：从 origin/release/v0.5.9 切出但 0 提交的 worktree，绝不能误判为已合入 develop
+        CreateWorktreeRequest reqZero;
+        reqZero.repoPath = repoDir;
+        reqZero.repoName = QStringLiteral("mb-demo");
+        reqZero.worktreeBaseDir = wtBaseDir;
+        reqZero.branchName = QStringLiteral("fix/from-release-no-commit");
+        reqZero.baseRef = QStringLiteral("origin/release/v0.5.9");
+        reqZero.createNewBranch = true;
+        const OperationResult resZero = WorktreeService::createWorktree(reqZero, nullptr);
+        QVERIFY2(resZero.ok, qPrintable(resZero.message));
+
+        // 场景 2：从 origin/develop 切出、0 提交后 rebase 到更新后的 origin/develop（空 rebase 落回基线），绝不能误判为已合入
+        CreateWorktreeRequest reqRebase;
+        reqRebase.repoPath = repoDir;
+        reqRebase.repoName = QStringLiteral("mb-demo");
+        reqRebase.worktreeBaseDir = wtBaseDir;
+        reqRebase.branchName = QStringLiteral("feat/empty-rebase");
+        reqRebase.baseRef = QStringLiteral("origin/develop");
+        reqRebase.createNewBranch = true;
+        const OperationResult resRebase = WorktreeService::createWorktree(reqRebase, nullptr);
+        QVERIFY2(resRebase.ok, qPrintable(resRebase.message));
+
+        // 推进 develop 一个新提交，然后在 feat/empty-rebase 上执行 rebase
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("develop")}, 10000, false).ok);
+        QVERIFY(writeTextFile(repoDir + QStringLiteral("/dev2.txt"), QStringLiteral("dev2\n")));
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("add"), QStringLiteral("dev2.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("develop 提交 2")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("push"), QStringLiteral("origin"), QStringLiteral("develop")}, 15000, false).ok);
+        QVERIFY(GitRunner::run(resRebase.createdPath, {QStringLiteral("rebase"), QStringLiteral("origin/develop")}, 10000, false).ok);
+
+        // 场景 3：从 origin/release/v0.5.9 切出并有独立提交，但 PR 关闭未合入
+        CreateWorktreeRequest reqClosed;
+        reqClosed.repoPath = repoDir;
+        reqClosed.repoName = QStringLiteral("mb-demo");
+        reqClosed.worktreeBaseDir = wtBaseDir;
+        reqClosed.branchName = QStringLiteral("fix/closed-unmerged-pr");
+        reqClosed.baseRef = QStringLiteral("origin/release/v0.5.9");
+        reqClosed.createNewBranch = true;
+        const OperationResult resClosed = WorktreeService::createWorktree(reqClosed, nullptr);
+        QVERIFY2(resClosed.ok, qPrintable(resClosed.message));
+        QVERIFY(writeTextFile(resClosed.createdPath + QStringLiteral("/closed.txt"), QStringLiteral("closed\n")));
+        QVERIFY(GitRunner::run(resClosed.createdPath, {QStringLiteral("add"), QStringLiteral("closed.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(resClosed.createdPath, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("未合入的 PR 提交")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(resClosed.createdPath, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"), QStringLiteral("fix/closed-unmerged-pr")}, 15000, false).ok);
+
+        // 场景 4：从 origin/release/v0.5.9 切出并提交，真实 --no-ff 合入 release/v0.5.9
+        CreateWorktreeRequest reqRealMerged;
+        reqRealMerged.repoPath = repoDir;
+        reqRealMerged.repoName = QStringLiteral("mb-demo");
+        reqRealMerged.worktreeBaseDir = wtBaseDir;
+        reqRealMerged.branchName = QStringLiteral("fix/real-merged-pr");
+        reqRealMerged.baseRef = QStringLiteral("origin/release/v0.5.9");
+        reqRealMerged.createNewBranch = true;
+        const OperationResult resRealMerged = WorktreeService::createWorktree(reqRealMerged, nullptr);
+        QVERIFY2(resRealMerged.ok, qPrintable(resRealMerged.message));
+        QVERIFY(writeTextFile(resRealMerged.createdPath + QStringLiteral("/merged_fix.txt"), QStringLiteral("ok\n")));
+        QVERIFY(GitRunner::run(resRealMerged.createdPath, {QStringLiteral("add"), QStringLiteral("merged_fix.txt")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(resRealMerged.createdPath, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("真实合入提交")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("release/v0.5.9")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("merge"), QStringLiteral("--no-ff"), QStringLiteral("fix/real-merged-pr"), QStringLiteral("-m"), QStringLiteral("合入真实修复")}, 10000, false).ok);
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("checkout"), QStringLiteral("develop")}, 10000, false).ok);
+
+        // 场景 5：本地无提交分支直接从 main 切出，分支管理列表不应标为已合入
+        QVERIFY(GitRunner::run(repoDir, {QStringLiteral("branch"), QStringLiteral("feat/fresh-from-main"), QStringLiteral("main")}, 10000, false).ok);
+
+        const QList<ProjectInfo> projects = RepoScanner::scanAllProjects({projectsRoot}, {}, {}, {});
+        QCOMPARE(projects.size(), 1);
+
+        QHash<QString, WorktreeInfo> wtByBranch;
+        for (const auto &wtItem : projects.first().worktrees) {
+            wtByBranch.insert(wtItem.branch, wtItem);
+        }
+
+        QVERIFY(wtByBranch.contains(QStringLiteral("fix/from-release-no-commit")));
+        QVERIFY2(wtByBranch[QStringLiteral("fix/from-release-no-commit")].mergedIntoBranches.isEmpty(), "从 release 切出未提交的分支不应误报已合入");
+
+        QVERIFY(wtByBranch.contains(QStringLiteral("feat/empty-rebase")));
+        QVERIFY2(wtByBranch[QStringLiteral("feat/empty-rebase")].mergedIntoBranches.isEmpty(), "空 rebase 落回基线的分支不应误报已合入");
+
+        QVERIFY(wtByBranch.contains(QStringLiteral("fix/closed-unmerged-pr")));
+        QVERIFY2(wtByBranch[QStringLiteral("fix/closed-unmerged-pr")].mergedIntoBranches.isEmpty(), "关闭未合入的分支不应误报已合入");
+
+        QVERIFY(wtByBranch.contains(QStringLiteral("fix/real-merged-pr")));
+        QVERIFY2(!wtByBranch[QStringLiteral("fix/real-merged-pr")].mergedIntoBranches.isEmpty(), "真实合入 release/v0.5.9 的分支应准确识别为已合入");
+
+        const QList<LocalBranchInfo> localBranches = WorktreeService::listLocalBranchDetails(repoDir, QStringLiteral("main"));
+        QHash<QString, LocalBranchInfo> branchByName;
+        for (const auto &b : localBranches) {
+            branchByName.insert(b.name, b);
+        }
+        QVERIFY(branchByName.contains(QStringLiteral("feat/fresh-from-main")));
+        QVERIFY(!branchByName[QStringLiteral("feat/fresh-from-main")].isMergedToDefault);
+        qInfo("跨集成分支与空 rebase 防误判合入回归校验通过");
+    }
 };
 
 QTEST_MAIN(TestWorktreeCore)

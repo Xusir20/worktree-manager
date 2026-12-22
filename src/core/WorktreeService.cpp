@@ -243,19 +243,19 @@ QList<LocalBranchInfo> WorktreeService::listLocalBranchDetails(
         }
     }
 
-    // 2. 识别已合入默认分支（本地默认分支或远端默认分支）的分支集合
+    // 2. 识别已合入默认分支（本地默认分支或远端默认分支）的候选分支集合，并保留默认分支 ref 用于精确校验
     QSet<QString> mergedSet;
+    QStringList defaultBaseRefs;
     if (!defaultBranch.isEmpty()) {
-        QStringList baseRefs;
         const QString localBase = QStringLiteral("refs/heads/") + defaultBranch;
         if (GitRunner::run(repoPath, {QStringLiteral("show-ref"), QStringLiteral("--verify"), QStringLiteral("--quiet"), localBase}).ok) {
-            baseRefs.append(localBase);
+            defaultBaseRefs.append(localBase);
         }
         const QString remoteBase = QStringLiteral("refs/remotes/origin/") + defaultBranch;
         if (GitRunner::run(repoPath, {QStringLiteral("show-ref"), QStringLiteral("--verify"), QStringLiteral("--quiet"), remoteBase}).ok) {
-            baseRefs.append(remoteBase);
+            defaultBaseRefs.append(remoteBase);
         }
-        for (const QString &baseRef : baseRefs) {
+        for (const QString &baseRef : defaultBaseRefs) {
             const auto mergedRes = GitRunner::run(repoPath, {
                 QStringLiteral("for-each-ref"),
                 QStringLiteral("--merged=") + baseRef,
@@ -272,6 +272,30 @@ QList<LocalBranchInfo> WorktreeService::listLocalBranchDetails(
             }
         }
     }
+
+    bool defaultFirstParentsLoaded = false;
+    QSet<QString> defaultFirstParents;
+    auto ensureDefaultFirstParents = [&]() {
+        if (defaultFirstParentsLoaded) {
+            return;
+        }
+        defaultFirstParentsLoaded = true;
+        for (const QString &baseRef : defaultBaseRefs) {
+            const auto fpRes = GitRunner::run(repoPath, {
+                QStringLiteral("rev-list"),
+                QStringLiteral("--first-parent"),
+                baseRef
+            });
+            if (fpRes.ok) {
+                for (const QString &line : fpRes.stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                    const QString sha = line.trimmed();
+                    if (!sha.isEmpty()) {
+                        defaultFirstParents.insert(sha);
+                    }
+                }
+            }
+        }
+    };
 
     // 3. 收集现有远端分支集合，用于与语言无关地判断上游是否已删除
     const QStringList remoteList = listRemoteBranches(repoPath);
@@ -358,7 +382,22 @@ QList<LocalBranchInfo> WorktreeService::listLocalBranchDetails(
         }
 
         info.isDefaultBranch = (!defaultBranch.isEmpty() && info.name == defaultBranch);
-        info.isMergedToDefault = (!info.isDefaultBranch && mergedSet.contains(info.name));
+        if (!info.isDefaultBranch && mergedSet.contains(info.name)) {
+            const RepoScanner::BranchHeadProvenance prov =
+                RepoScanner::inspectBranchHeadProvenance(repoPath, info.name, info.fullCommit);
+            if (prov.staysAtCreatedBase || prov.latestIsResetOrCheckout) {
+                info.isMergedToDefault = false;
+            } else {
+                ensureDefaultFirstParents();
+                if (defaultFirstParents.contains(info.fullCommit)) {
+                    info.isMergedToDefault = prov.headCreatedByBranchCommit;
+                } else {
+                    info.isMergedToDefault = true;
+                }
+            }
+        } else {
+            info.isMergedToDefault = false;
+        }
 
         const auto boundIt = boundMap.constFind(info.name);
         if (boundIt != boundMap.constEnd()) {
