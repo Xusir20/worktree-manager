@@ -599,6 +599,12 @@ private slots:
             QVERIFY(IdeLauncher::requiresAsyncOpen(*orcaAgentIde));
             QCOMPARE(orcaAgentIde->appPath, orcaIde->appPath);
         }
+        if (QFileInfo::exists(QStringLiteral("/Applications/OpenIDEA.app"))) {
+            const IdeInfo *openIdeaIde = IdeLauncher::findIdeById(ides, QStringLiteral("openidea"));
+            QVERIFY(openIdeaIde != nullptr);
+            QCOMPARE(openIdeaIde->name, QStringLiteral("OpenIDEA"));
+            QVERIFY(!IdeLauncher::requiresAsyncOpen(*openIdeaIde));
+        }
         qInfo("本机 IDE 自动识别完成，数量: %d", static_cast<int>(ides.size()));
     }
 

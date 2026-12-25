@@ -40,6 +40,7 @@ QList<KnownIdeSpec> knownIdeSpecs() {
         {"qtcreator", "Qt Creator", {QStringLiteral("Qt Creator.app")}},
         {"xcode", "Xcode", {QStringLiteral("Xcode.app")}},
         {"opencode", "OpenCode", {QStringLiteral("OpenCode.app")}},
+        {"openidea", "OpenIDEA", {QStringLiteral("OpenIDEA.app")}},
         {"zcode", "ZCode", {QStringLiteral("ZCode.app")}},
         {"orca", "Orca", {QStringLiteral("Orca.app")}},
         {"orca-agent", "Orca Agent", {QStringLiteral("Orca.app")}}
