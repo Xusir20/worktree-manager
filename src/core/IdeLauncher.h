@@ -53,6 +53,11 @@ public:
         const QByteArray &jsonData,
         const QString &targetPath
     );
+    static QString pickDefaultOrcaAgentId(
+        const QByteArray &jsonData,
+        QString *displayNameOut = nullptr
+    );
+    static bool hasOpenOrcaAgentChatInListJson(const QByteArray &jsonData);
     static QString extractOrcaErrorMessage(
         const QByteArray &stdoutData,
         const QString &stderrText

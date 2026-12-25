@@ -593,6 +593,11 @@ private slots:
             QVERIFY(orcaIde != nullptr);
             QVERIFY(IdeLauncher::requiresAsyncOpen(*orcaIde));
             QVERIFY(!IdeLauncher::findOrcaCliPath(orcaIde->appPath).isEmpty());
+
+            const IdeInfo *orcaAgentIde = IdeLauncher::findIdeById(ides, QStringLiteral("orca-agent"));
+            QVERIFY(orcaAgentIde != nullptr);
+            QVERIFY(IdeLauncher::requiresAsyncOpen(*orcaAgentIde));
+            QCOMPARE(orcaAgentIde->appPath, orcaIde->appPath);
         }
         qInfo("本机 IDE 自动识别完成，数量: %d", static_cast<int>(ides.size()));
     }
@@ -620,12 +625,16 @@ private slots:
         IdeInfo orcaIde;
         orcaIde.id = QStringLiteral("orca");
         orcaIde.name = QStringLiteral("Orca");
+        IdeInfo orcaAgentIde;
+        orcaAgentIde.id = QStringLiteral("orca-agent");
+        orcaAgentIde.name = QStringLiteral("Orca Agent");
         IdeInfo pycharmIde;
         pycharmIde.id = QStringLiteral("pycharm");
         pycharmIde.name = QStringLiteral("PyCharm");
         QVERIFY(IdeLauncher::requiresAsyncOpen(orcaIde));
+        QVERIFY(IdeLauncher::requiresAsyncOpen(orcaAgentIde));
         QVERIFY(!IdeLauncher::requiresAsyncOpen(pycharmIde));
-        QCOMPARE(IdeLauncher::inferIdeForRepo(repoDir, {orcaIde, pycharmIde}), QStringLiteral("pycharm"));
+        QCOMPARE(IdeLauncher::inferIdeForRepo(repoDir, {orcaIde, orcaAgentIde, pycharmIde}), QStringLiteral("pycharm"));
 
         // 目标类型判定校验
         QCOMPARE(IdeLauncher::resolveOrcaTargetKind(repoDir), OrcaTargetKind::GitWorktree);
@@ -672,6 +681,29 @@ private slots:
             IdeLauncher::extractOrcaErrorMessage(QByteArray(), QStringLiteral("命令行执行失败")),
             QStringLiteral("命令行执行失败")
         );
+
+        // Orca Agent 默认选取与已有 Chat 对话检测校验
+        const QByteArray installedAgentsJson = QByteArrayLiteral(
+            R"({"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}})"
+        );
+        QString pickedName;
+        QCOMPARE(IdeLauncher::pickDefaultOrcaAgentId(installedAgentsJson, &pickedName), QStringLiteral("codex"));
+        QCOMPARE(pickedName, QStringLiteral("Codex"));
+
+        const QByteArray noDefaultAgentsJson = QByteArrayLiteral(
+            R"({"ok":true,"result":{"agents":[{"id":"grok","name":"Grok","default":false},{"id":"claude","name":"Claude","default":false}]}})"
+        );
+        QCOMPARE(IdeLauncher::pickDefaultOrcaAgentId(noDefaultAgentsJson, &pickedName), QStringLiteral("claude"));
+        QCOMPARE(pickedName, QStringLiteral("Claude"));
+        QVERIFY(IdeLauncher::pickDefaultOrcaAgentId(QByteArrayLiteral(R"({"ok":true,"result":{"agents":[]}})")).isEmpty());
+
+        QVERIFY(!IdeLauncher::hasOpenOrcaAgentChatInListJson(QByteArrayLiteral(R"({"ok":true,"result":{"agents":[]}})")));
+        QVERIFY(!IdeLauncher::hasOpenOrcaAgentChatInListJson(QByteArrayLiteral(
+            R"({"ok":true,"result":{"agents":[{"id":"orca_session_id:1","surface":"terminal"}]}})"
+        )));
+        QVERIFY(IdeLauncher::hasOpenOrcaAgentChatInListJson(QByteArrayLiteral(
+            R"({"ok":true,"result":{"agents":[{"id":"orca_session_id:1","surface":"terminal"},{"id":"orca_session_id:2","surface":"chat"}]}})"
+        )));
         qInfo("Orca 启动器辅助解析与目标判定校验通过");
     }
 
@@ -800,6 +832,7 @@ private slots:
         QVERIFY(!branchByName[QStringLiteral("feat/fresh-from-main")].isMergedToDefault);
         qInfo("跨集成分支与空 rebase 防误判合入回归校验通过");
     }
+
 };
 
 QTEST_MAIN(TestWorktreeCore)

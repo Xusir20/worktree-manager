@@ -41,7 +41,8 @@ QList<KnownIdeSpec> knownIdeSpecs() {
         {"xcode", "Xcode", {QStringLiteral("Xcode.app")}},
         {"opencode", "OpenCode", {QStringLiteral("OpenCode.app")}},
         {"zcode", "ZCode", {QStringLiteral("ZCode.app")}},
-        {"orca", "Orca", {QStringLiteral("Orca.app")}}
+        {"orca", "Orca", {QStringLiteral("Orca.app")}},
+        {"orca-agent", "Orca Agent", {QStringLiteral("Orca.app")}}
     };
 }
 
@@ -161,7 +162,77 @@ void focusOrcaMainWindow(const QString &cliPath, const QString &appPath) {
     }
 }
 
-IdeOpenResult openInOrca(const IdeInfo &ide, const QString &dirPath, const IdeOpenOptions &options) {
+bool ensureOrcaAgentChat(
+    const QString &cliPath,
+    const QString &appPath,
+    const QString &worktreeSelector,
+    IdeOpenResult &out
+) {
+    // 1. 若该工作区已存在打开的 Agent Chat 对话，直接聚焦，避免重复新建
+    const OrcaCliResult agentListRes = runOrcaCli(
+        cliPath,
+        {QStringLiteral("agent"), QStringLiteral("list"), QStringLiteral("--worktree"),
+         worktreeSelector, QStringLiteral("--json")},
+        10000
+    );
+    if (agentListRes.ok && IdeLauncher::hasOpenOrcaAgentChatInListJson(agentListRes.stdoutBytes)) {
+        focusOrcaMainWindow(cliPath, appPath);
+        out.ok = true;
+        out.message = QStringLiteral("已在 Orca 中聚焦已有 Agent 对话区");
+        return true;
+    }
+
+    // 2. 获取 Orca 当前默认 Agent
+    OrcaCliResult installedRes = runOrcaCli(
+        cliPath,
+        {QStringLiteral("agent"), QStringLiteral("installed"), QStringLiteral("--worktree"),
+         worktreeSelector, QStringLiteral("--json")},
+        10000
+    );
+    if (!installedRes.ok) {
+        installedRes = runOrcaCli(
+            cliPath,
+            {QStringLiteral("agent"), QStringLiteral("installed"), QStringLiteral("--json")},
+            10000
+        );
+    }
+
+    QString agentDisplayName;
+    const QString agentId = installedRes.ok
+        ? IdeLauncher::pickDefaultOrcaAgentId(installedRes.stdoutBytes, &agentDisplayName)
+        : QString();
+    if (agentId.isEmpty()) {
+        out.errorMessage = QStringLiteral("未在 Orca 中检测到可用的 Agent，请先在 Orca 中配置至少一个 Agent");
+        return false;
+    }
+
+    // 3. 在目标工作区拉起并聚焦 Chat 对话区
+    const OrcaCliResult launchRes = runOrcaCli(
+        cliPath,
+        {QStringLiteral("agent"), QStringLiteral("launch"), QStringLiteral("--agent"), agentId,
+         QStringLiteral("--worktree"), worktreeSelector, QStringLiteral("--surface"), QStringLiteral("chat"),
+         QStringLiteral("--focus"), QStringLiteral("--json")},
+        20000
+    );
+    if (!launchRes.ok) {
+        const QString detail = IdeLauncher::extractOrcaErrorMessage(launchRes.stdoutBytes, launchRes.stderrText);
+        out.errorMessage = QStringLiteral("在 Orca 中启动 %1 对话区失败").arg(agentDisplayName.isEmpty() ? agentId : agentDisplayName)
+            + (detail.isEmpty() ? QString() : QStringLiteral(": ") + detail);
+        return false;
+    }
+
+    focusOrcaMainWindow(cliPath, appPath);
+    out.ok = true;
+    out.message = QStringLiteral("已在 Orca 中打开 %1 对话区").arg(agentDisplayName.isEmpty() ? agentId : agentDisplayName);
+    return true;
+}
+
+IdeOpenResult openInOrca(
+    const IdeInfo &ide,
+    const QString &dirPath,
+    const IdeOpenOptions &options,
+    bool launchAgentChat
+) {
     IdeOpenResult out;
     const QString cliPath = IdeLauncher::findOrcaCliPath(ide.appPath);
     if (cliPath.isEmpty()) {
@@ -225,6 +296,30 @@ IdeOpenResult openInOrca(const IdeInfo &ide, const QString &dirPath, const IdeOp
     );
 
     if (!isGitTarget) {
+        if (launchAgentChat) {
+            QString folderSelector = QStringLiteral("path:") + canonicalDir;
+            const OrcaCliResult wtListRes = runOrcaCli(
+                cliPath,
+                {QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--json")},
+                10000
+            );
+            if (wtListRes.ok) {
+                const QString wtId = IdeLauncher::findOrcaWorktreeIdInListJson(wtListRes.stdoutBytes, canonicalDir);
+                if (!wtId.isEmpty()) {
+                    folderSelector = QStringLiteral("id:") + wtId;
+                }
+            }
+            IdeOpenResult chatRes;
+            if (ensureOrcaAgentChat(cliPath, ide.appPath, folderSelector, chatRes)) {
+                return chatRes;
+            }
+            focusOrcaMainWindow(cliPath, ide.appPath);
+            const QString folderName = QFileInfo(canonicalDir).fileName();
+            out.ok = true;
+            out.message = QStringLiteral("已聚焦 Orca 主窗口，请在左侧栏点击「%1」进入 Agent 对话区").arg(folderName);
+            return out;
+        }
+
         focusOrcaMainWindow(cliPath, ide.appPath);
         const QString folderName = QFileInfo(canonicalDir).fileName();
         out.ok = true;
@@ -245,6 +340,7 @@ IdeOpenResult openInOrca(const IdeInfo &ide, const QString &dirPath, const IdeOp
 
     // 4. 激活目标 Worktree（刚导入仓库时等待 Orca 索引同步，最多重试 3 次）
     QString lastActivateErr;
+    QString activeWorktreeSelector = QStringLiteral("path:") + canonicalDir;
     bool activated = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
         const OrcaCliResult actRes = runOrcaCli(
@@ -254,6 +350,7 @@ IdeOpenResult openInOrca(const IdeInfo &ide, const QString &dirPath, const IdeOp
             15000
         );
         if (actRes.ok) {
+            activeWorktreeSelector = QStringLiteral("path:") + canonicalDir;
             activated = true;
             break;
         }
@@ -269,13 +366,15 @@ IdeOpenResult openInOrca(const IdeInfo &ide, const QString &dirPath, const IdeOp
         if (wtListRes.ok) {
             const QString wtId = IdeLauncher::findOrcaWorktreeIdInListJson(wtListRes.stdoutBytes, canonicalDir);
             if (!wtId.isEmpty()) {
+                const QString idSelector = QStringLiteral("id:") + wtId;
                 const OrcaCliResult actByIdRes = runOrcaCli(
                     cliPath,
                     {QStringLiteral("worktree"), QStringLiteral("activate"), QStringLiteral("--worktree"),
-                     QStringLiteral("id:") + wtId, QStringLiteral("--json")},
+                     idSelector, QStringLiteral("--json")},
                     15000
                 );
                 if (actByIdRes.ok) {
+                    activeWorktreeSelector = idSelector;
                     activated = true;
                     break;
                 }
@@ -291,6 +390,11 @@ IdeOpenResult openInOrca(const IdeInfo &ide, const QString &dirPath, const IdeOp
     if (!activated) {
         out.errorMessage = QStringLiteral("在 Orca 中激活工作树失败")
             + (lastActivateErr.isEmpty() ? QString() : QStringLiteral(": ") + lastActivateErr);
+        return out;
+    }
+
+    if (launchAgentChat) {
+        ensureOrcaAgentChat(cliPath, ide.appPath, activeWorktreeSelector, out);
         return out;
     }
 
@@ -370,7 +474,7 @@ const IdeInfo *IdeLauncher::findIdeById(const QList<IdeInfo> &ides, const QStrin
 }
 
 bool IdeLauncher::requiresAsyncOpen(const IdeInfo &ide) {
-    return ide.id == QStringLiteral("orca");
+    return ide.id == QStringLiteral("orca") || ide.id == QStringLiteral("orca-agent");
 }
 
 QString IdeLauncher::findOrcaCliPath(const QString &appPath) {
@@ -476,6 +580,92 @@ QString IdeLauncher::findOrcaWorktreeIdInListJson(const QByteArray &jsonData, co
     return {};
 }
 
+QString IdeLauncher::pickDefaultOrcaAgentId(const QByteArray &jsonData, QString *displayNameOut) {
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonData, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return {};
+    }
+
+    const QJsonArray agents = doc.object().value(QStringLiteral("result")).toObject().value(QStringLiteral("agents")).toArray();
+    if (agents.isEmpty()) {
+        return {};
+    }
+
+    auto assignAndReturn = [&](const QJsonObject &obj) -> QString {
+        const QString id = obj.value(QStringLiteral("id")).toString().trimmed();
+        if (displayNameOut != nullptr) {
+            const QString name = obj.value(QStringLiteral("name")).toString().trimmed();
+            *displayNameOut = name.isEmpty() ? id : name;
+        }
+        return id;
+    };
+
+    for (const QJsonValue &val : agents) {
+        const QJsonObject obj = val.toObject();
+        if (obj.value(QStringLiteral("default")).toBool(false) && !obj.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
+            return assignAndReturn(obj);
+        }
+    }
+
+    const QStringList preferredIds = {
+        QStringLiteral("codex"),
+        QStringLiteral("claude"),
+        QStringLiteral("antigravity"),
+        QStringLiteral("opencode"),
+        QStringLiteral("gemini"),
+        QStringLiteral("kiro")
+    };
+    for (const QString &pref : preferredIds) {
+        for (const QJsonValue &val : agents) {
+            const QJsonObject obj = val.toObject();
+            if (obj.value(QStringLiteral("id")).toString().trimmed() == pref) {
+                return assignAndReturn(obj);
+            }
+        }
+    }
+
+    for (const QJsonValue &val : agents) {
+        const QJsonObject obj = val.toObject();
+        if (!obj.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
+            return assignAndReturn(obj);
+        }
+    }
+    return {};
+}
+
+bool IdeLauncher::hasOpenOrcaAgentChatInListJson(const QByteArray &jsonData) {
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonData, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return false;
+    }
+
+    const QJsonArray agents = doc.object().value(QStringLiteral("result")).toObject().value(QStringLiteral("agents")).toArray();
+    for (const QJsonValue &val : agents) {
+        const QJsonObject obj = val.toObject();
+        if (obj.isEmpty()) {
+            continue;
+        }
+        const QString surface = obj.value(QStringLiteral("surface")).toString().trimmed().toLower();
+        const QString kind = obj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+        const QString type = obj.value(QStringLiteral("type")).toString().trimmed().toLower();
+        if (surface == QStringLiteral("chat") || kind == QStringLiteral("chat") || type == QStringLiteral("chat")) {
+            return true;
+        }
+        if (surface == QStringLiteral("terminal") || surface == QStringLiteral("cli")
+            || kind == QStringLiteral("terminal") || kind == QStringLiteral("cli")
+            || type == QStringLiteral("terminal") || type == QStringLiteral("cli")) {
+            continue;
+        }
+        if (!obj.value(QStringLiteral("id")).toString().trimmed().isEmpty()
+            || !obj.value(QStringLiteral("sessionId")).toString().trimmed().isEmpty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 QString IdeLauncher::extractOrcaErrorMessage(const QByteArray &stdoutData, const QString &stderrText) {
     QJsonParseError parseErr;
     const QJsonDocument doc = QJsonDocument::fromJson(stdoutData, &parseErr);
@@ -522,7 +712,10 @@ IdeOpenResult IdeLauncher::openInIdeDetailed(
     }
 
     if (ide.id == QStringLiteral("orca")) {
-        return openInOrca(ide, dirPath, options);
+        return openInOrca(ide, dirPath, options, false);
+    }
+    if (ide.id == QStringLiteral("orca-agent")) {
+        return openInOrca(ide, dirPath, options, true);
     }
 
     const bool started = QProcess::startDetached(
