@@ -160,6 +160,12 @@ struct AppSettings {
     bool syncNoteToGitDescription = true;
     bool minimizeToTrayOnClose = true;
     bool autoOpenIdeAfterCreate = true;
+
+    // AI 分支名生成配置（OpenAI 兼容接口）
+    QString aiApiBaseUrl;
+    QString aiApiKey;
+    QString aiModel;
+    QString aiBranchPrompt;
 };
 
 struct CreateWorktreeRequest {

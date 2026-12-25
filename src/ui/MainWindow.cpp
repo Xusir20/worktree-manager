@@ -1115,6 +1115,7 @@ void MainWindow::openBranchManagerDialog(const QString &preselectedRepoPath) {
     bringToFront();
     BranchManagerDialog dialog(gitRepos, m_settings, m_installedIdes, m_store, targetRepo, this);
     dialog.exec();
+    m_settings = m_store->loadSettings();
     if (dialog.hasChanges()) {
         refreshAsync(false);
     }
@@ -1130,7 +1131,10 @@ void MainWindow::openCreateWorktreeDialog() {
     }
 
     bringToFront();
-    CreateWorktreeDialog dialog(gitRepos, m_settings, preselectRepo, this);
+    CreateWorktreeDialog dialog(gitRepos, m_settings, preselectRepo, this, QString(), m_store);
+    connect(&dialog, &CreateWorktreeDialog::settingsUpdated, this, [this](const AppSettings &updated) {
+        m_settings = updated;
+    });
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }

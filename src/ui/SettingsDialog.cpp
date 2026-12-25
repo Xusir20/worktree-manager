@@ -1,6 +1,7 @@
 #include "ui/SettingsDialog.h"
 
 #include "core/IdeLauncher.h"
+#include "ui/AiConfigWidget.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -155,6 +156,17 @@ SettingsDialog::SettingsDialog(
     projLayout->addStretch(1);
 
     tabs->addTab(projectTab, QStringLiteral("项目 IDE 与文件同步"));
+
+    // Tab 3: AI Branch Naming
+    auto *aiTab = new QWidget(tabs);
+    auto *aiLayout = new QVBoxLayout(aiTab);
+    aiLayout->setContentsMargins(12, 12, 12, 12);
+    aiLayout->setSpacing(12);
+    m_aiConfigWidget = new AiConfigWidget(m_settings, aiTab);
+    aiLayout->addWidget(m_aiConfigWidget);
+    aiLayout->addStretch(1);
+    tabs->addTab(aiTab, QStringLiteral("AI 分支命名"));
+
     root->addWidget(tabs, 1);
 
     auto *btnRow = new QHBoxLayout();
@@ -289,6 +301,9 @@ AppSettings SettingsDialog::resultSettings() const {
     out.syncNoteToGitDescription = m_syncGitDescCheck->isChecked();
     out.minimizeToTrayOnClose = m_minimizeTrayCheck->isChecked();
     out.autoOpenIdeAfterCreate = m_autoOpenIdeCheck->isChecked();
+    if (m_aiConfigWidget != nullptr) {
+        m_aiConfigWidget->applyToSettings(out);
+    }
     return out;
 }
 

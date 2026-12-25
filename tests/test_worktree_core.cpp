@@ -1,3 +1,4 @@
+#include "core/AiBranchGenerator.h"
 #include "core/GitRunner.h"
 #include "core/IdeLauncher.h"
 #include "core/MetadataStore.h"
@@ -7,6 +8,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -77,6 +81,10 @@ private slots:
         s.worktreeBaseDir = tmp.filePath(QStringLiteral("worktrees"));
         s.recycleDir = tmp.filePath(QStringLiteral("worktrees/_recycle"));
         s.theme = QStringLiteral("dark");
+        s.aiApiBaseUrl = QStringLiteral("https://api.deepseek.com/v1");
+        s.aiApiKey = QStringLiteral("sk-test-token");
+        s.aiModel = QStringLiteral("deepseek-chat");
+        s.aiBranchPrompt = QStringLiteral("统一使用 feat/ 或 fix/ 前缀");
         QVERIFY(store.saveSettings(s));
 
         const AppSettings loaded = store.loadSettings();
@@ -84,6 +92,10 @@ private slots:
         QCOMPARE(loaded.worktreeBaseDir, s.worktreeBaseDir);
         QCOMPARE(loaded.recycleDir, s.recycleDir);
         QCOMPARE(loaded.theme, QStringLiteral("dark"));
+        QCOMPARE(loaded.aiApiBaseUrl, QStringLiteral("https://api.deepseek.com/v1"));
+        QCOMPARE(loaded.aiApiKey, QStringLiteral("sk-test-token"));
+        QCOMPARE(loaded.aiModel, QStringLiteral("deepseek-chat"));
+        QCOMPARE(loaded.aiBranchPrompt, QStringLiteral("统一使用 feat/ 或 fix/ 前缀"));
 
         const QString wtPath = tmp.filePath(QStringLiteral("worktrees/demo/feat-login"));
         QVERIFY(store.saveWorktreeNote(wtPath, QStringLiteral("SSO登录重构，待补单测"), QStringLiteral("testing")));
@@ -839,6 +851,113 @@ private slots:
         qInfo("跨集成分支与空 rebase 防误判合入回归校验通过");
     }
 
+    void testAiBranchGeneratorHelpers() {
+        // 1. 端点 URL 规范化
+        QCOMPARE(
+            AiBranchGenerator::buildChatCompletionsUrl(QStringLiteral("https://api.deepseek.com/v1")),
+            QStringLiteral("https://api.deepseek.com/v1/chat/completions")
+        );
+        QCOMPARE(
+            AiBranchGenerator::buildChatCompletionsUrl(QStringLiteral("https://api.deepseek.com/v1/")),
+            QStringLiteral("https://api.deepseek.com/v1/chat/completions")
+        );
+        QCOMPARE(
+            AiBranchGenerator::buildChatCompletionsUrl(QStringLiteral("https://api.openai.com")),
+            QStringLiteral("https://api.openai.com/v1/chat/completions")
+        );
+        QCOMPARE(
+            AiBranchGenerator::buildChatCompletionsUrl(QStringLiteral("https://api.openai.com/v1/chat/completions")),
+            QStringLiteral("https://api.openai.com/v1/chat/completions")
+        );
+        QCOMPARE(
+            AiBranchGenerator::buildModelsUrl(QStringLiteral("https://api.deepseek.com/v1/chat/completions")),
+            QStringLiteral("https://api.deepseek.com/v1/models")
+        );
+        QCOMPARE(
+            AiBranchGenerator::buildModelsUrl(QStringLiteral("http://localhost:11434")),
+            QStringLiteral("http://localhost:11434/v1/models")
+        );
+
+        // 2. 配置校验：云端需要 API Key，本地 Ollama 可免 Key
+        AppSettings cloudCfg;
+        cloudCfg.aiApiBaseUrl = QStringLiteral("https://api.openai.com/v1");
+        cloudCfg.aiModel = QStringLiteral("gpt-4o-mini");
+        QVERIFY(!AiBranchGenerator::validateSettings(cloudCfg));
+        cloudCfg.aiApiKey = QStringLiteral("sk-demo");
+        QVERIFY(AiBranchGenerator::validateSettings(cloudCfg));
+
+        AppSettings localCfg;
+        localCfg.aiApiBaseUrl = QStringLiteral("http://localhost:11434/v1");
+        localCfg.aiModel = QStringLiteral("qwen2.5-coder:7b");
+        QVERIFY(AiBranchGenerator::validateSettings(localCfg));
+
+        // 3. 分支名清洗与合法性校验
+        QCOMPARE(AiBranchGenerator::sanitizeBranchName(QStringLiteral("1. `Feat/SSO Token Refresh`")), QStringLiteral("feat/sso-token-refresh"));
+        QCOMPARE(AiBranchGenerator::sanitizeBranchName(QStringLiteral("- fix/outbox..retry.lock (推荐)")), QStringLiteral("fix/outbox-retry"));
+        QVERIFY(AiBranchGenerator::sanitizeBranchName(QStringLiteral("纯中文无英文")).isEmpty());
+        QVERIFY(AiBranchGenerator::containsChinese(QStringLiteral("修复登录超时")));
+        QVERIFY(!AiBranchGenerator::containsChinese(QStringLiteral("fix/login-timeout")));
+
+        // 4. 多格式响应解析（标准 JSON 数组 / 代码块 + think 标签 / 编号纯文本回退）
+        auto makeChatResp = [](const QString &content) -> QByteArray {
+            QJsonObject msg;
+            msg.insert(QStringLiteral("content"), content);
+            QJsonObject choice;
+            choice.insert(QStringLiteral("message"), msg);
+            QJsonObject root;
+            root.insert(QStringLiteral("choices"), QJsonArray{choice});
+            return QJsonDocument(root).toJson(QJsonDocument::Compact);
+        };
+
+        const QByteArray jsonArrResp = makeChatResp(
+            QStringLiteral("[\"feat/sso-login\", \"feat/refactor-sso-auth\", \"feat/sso-token-refresh\"]")
+        );
+        QCOMPARE(
+            AiBranchGenerator::parseBranchCandidates(jsonArrResp),
+            QStringList({QStringLiteral("feat/sso-login"), QStringLiteral("feat/refactor-sso-auth"), QStringLiteral("feat/sso-token-refresh")})
+        );
+
+        const QByteArray thinkFenceResp = makeChatResp(
+            QStringLiteral("<think>先分析需求</think>\n```json\n[\"fix/retry-loop\", \"fix/token-refresh-loop\", \"fix/retry-loop\", \"hotfix/auth-loop\"]\n```")
+        );
+        QCOMPARE(
+            AiBranchGenerator::parseBranchCandidates(thinkFenceResp),
+            QStringList({QStringLiteral("fix/retry-loop"), QStringLiteral("fix/token-refresh-loop"), QStringLiteral("hotfix/auth-loop")})
+        );
+
+        const QByteArray numberedFallbackResp = makeChatResp(
+            QStringLiteral("1. feat/branch-ai-gen\n2. feat/ai-branch-naming\n3. feat/smart-branch-name")
+        );
+        QCOMPARE(
+            AiBranchGenerator::parseBranchCandidates(numberedFallbackResp),
+            QStringList({QStringLiteral("feat/branch-ai-gen"), QStringLiteral("feat/ai-branch-naming"), QStringLiteral("feat/smart-branch-name")})
+        );
+
+        // 5. 模型列表解析与错误信息提取
+        const QByteArray modelsResp = QJsonDocument(QJsonObject{
+            {QStringLiteral("data"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("gpt-4o-mini")}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("deepseek-chat")}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("gpt-4o-mini")}}
+            }}
+        }).toJson(QJsonDocument::Compact);
+        QCOMPARE(
+            AiBranchGenerator::parseModelsResponse(modelsResp),
+            QStringList({QStringLiteral("deepseek-chat"), QStringLiteral("gpt-4o-mini")})
+        );
+
+        const QByteArray errResp = QJsonDocument(QJsonObject{
+            {QStringLiteral("error"), QJsonObject{
+                {QStringLiteral("message"), QStringLiteral("Incorrect API key provided")}
+            }}
+        }).toJson(QJsonDocument::Compact);
+        QCOMPARE(
+            AiBranchGenerator::extractApiErrorMessage(errResp, QStringLiteral("网络失败"), 401),
+            QStringLiteral("HTTP 401: Incorrect API key provided")
+        );
+
+        qInfo("AI 分支名生成核心解析与校验通过");
+    }
 };
 
 QTEST_MAIN(TestWorktreeCore)

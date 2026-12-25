@@ -13,6 +13,8 @@ class QListWidget;
 
 namespace wt {
 
+class AiConfigWidget;
+
 class SettingsDialog : public QDialog {
     Q_OBJECT
 
@@ -54,6 +56,8 @@ private:
     QComboBox *m_projectIdeCombo = nullptr;
     QLineEdit *m_projectSyncFilesEdit = nullptr;
     QComboBox *m_projectSyncModeCombo = nullptr;
+
+    AiConfigWidget *m_aiConfigWidget = nullptr;
 };
 
 } // namespace wt

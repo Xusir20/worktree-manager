@@ -218,6 +218,18 @@ AppSettings MetadataStore::loadSettings() {
     if (kv.contains(QStringLiteral("auto_open_ide"))) {
         settings.autoOpenIdeAfterCreate = (kv.value(QStringLiteral("auto_open_ide")) == QStringLiteral("1"));
     }
+    if (kv.contains(QStringLiteral("ai_api_base_url"))) {
+        settings.aiApiBaseUrl = kv.value(QStringLiteral("ai_api_base_url")).trimmed();
+    }
+    if (kv.contains(QStringLiteral("ai_api_key"))) {
+        settings.aiApiKey = kv.value(QStringLiteral("ai_api_key")).trimmed();
+    }
+    if (kv.contains(QStringLiteral("ai_model"))) {
+        settings.aiModel = kv.value(QStringLiteral("ai_model")).trimmed();
+    }
+    if (kv.contains(QStringLiteral("ai_branch_prompt"))) {
+        settings.aiBranchPrompt = kv.value(QStringLiteral("ai_branch_prompt")).trimmed();
+    }
 
     return settings;
 }
@@ -237,7 +249,11 @@ bool MetadataStore::saveSettings(const AppSettings &settings) {
         {QStringLiteral("theme"), settings.theme},
         {QStringLiteral("sync_note_to_git"), settings.syncNoteToGitDescription ? QStringLiteral("1") : QStringLiteral("0")},
         {QStringLiteral("minimize_to_tray"), settings.minimizeToTrayOnClose ? QStringLiteral("1") : QStringLiteral("0")},
-        {QStringLiteral("auto_open_ide"), settings.autoOpenIdeAfterCreate ? QStringLiteral("1") : QStringLiteral("0")}
+        {QStringLiteral("auto_open_ide"), settings.autoOpenIdeAfterCreate ? QStringLiteral("1") : QStringLiteral("0")},
+        {QStringLiteral("ai_api_base_url"), settings.aiApiBaseUrl.trimmed()},
+        {QStringLiteral("ai_api_key"), settings.aiApiKey.trimmed()},
+        {QStringLiteral("ai_model"), settings.aiModel.trimmed()},
+        {QStringLiteral("ai_branch_prompt"), settings.aiBranchPrompt.trimmed()}
     };
 
     if (!db.transaction()) {

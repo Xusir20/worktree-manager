@@ -19,6 +19,8 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent Sql Network Test)
 
 add_library(wt_core STATIC
     src/model/Types.h
+    src/core/AiBranchGenerator.h
+    src/core/AiBranchGenerator.cpp
     src/core/GitRunner.h
     src/core/GitRunner.cpp
     src/core/MetadataStore.h
@@ -39,6 +41,7 @@ target_link_libraries(wt_core PUBLIC
     Qt6::Widgets
     Qt6::Concurrent
     Qt6::Sql
+    Qt6::Network
 )
 
 option(BUILD_GUI "Build Qt Widgets GUI application" ON)
@@ -67,6 +70,8 @@ if(BUILD_GUI)
         src/ui/BranchManagerDialog.cpp
         src/ui/CleanConfirmDialog.h
         src/ui/CleanConfirmDialog.cpp
+        src/ui/AiConfigWidget.h
+        src/ui/AiConfigWidget.cpp
         src/ui/SettingsDialog.h
         src/ui/SettingsDialog.cpp
         resources/resources.qrc

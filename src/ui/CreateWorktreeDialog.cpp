@@ -1,6 +1,9 @@
 #include "ui/CreateWorktreeDialog.h"
 
+#include "core/AiBranchGenerator.h"
+#include "core/MetadataStore.h"
 #include "core/WorktreeService.h"
+#include "ui/AiConfigWidget.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -9,9 +12,13 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QSet>
+#include <QStyle>
 #include <QVBoxLayout>
+#include <QWidget>
 
 namespace wt {
 
@@ -20,19 +27,24 @@ CreateWorktreeDialog::CreateWorktreeDialog(
     const AppSettings &settings,
     const QString &preselectedRepoPath,
     QWidget *parent,
-    const QString &preselectedExistingBranch
+    const QString &preselectedExistingBranch,
+    MetadataStore *store
 )
-    : QDialog(parent), m_projects(projects), m_settings(settings) {
+    : QDialog(parent),
+      m_projects(projects),
+      m_settings(settings),
+      m_store(store),
+      m_aiGenerator(new AiBranchGenerator(this)) {
     setWindowTitle(QStringLiteral("新建 Worktree"));
-    setMinimumWidth(540);
+    setMinimumWidth(590);
 
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(18, 18, 18, 18);
     root->setSpacing(12);
 
-    auto *form = new QFormLayout();
-    form->setSpacing(10);
-    form->setLabelAlignment(Qt::AlignRight);
+    m_formLayout = new QFormLayout();
+    m_formLayout->setSpacing(10);
+    m_formLayout->setLabelAlignment(Qt::AlignRight);
 
     m_projectCombo = new QComboBox(this);
     int preIndex = 0;
@@ -43,7 +55,7 @@ CreateWorktreeDialog::CreateWorktreeDialog(
             preIndex = i;
         }
     }
-    form->addRow(QStringLiteral("所属项目:"), m_projectCombo);
+    m_formLayout->addRow(QStringLiteral("所属项目:"), m_projectCombo);
 
     auto *modeRow = new QHBoxLayout();
     m_newBranchRadio = new QRadioButton(QStringLiteral("基于基准分支新建分支"), this);
@@ -52,42 +64,76 @@ CreateWorktreeDialog::CreateWorktreeDialog(
     modeRow->addWidget(m_newBranchRadio);
     modeRow->addWidget(m_existingBranchRadio);
     modeRow->addStretch(1);
-    form->addRow(QStringLiteral("创建方式:"), modeRow);
+    m_formLayout->addRow(QStringLiteral("创建方式:"), modeRow);
 
     m_baseBranchLabel = new QLabel(QStringLiteral("基准分支:"), this);
     m_baseBranchCombo = new QComboBox(this);
     m_baseBranchCombo->setEditable(true);
-    form->addRow(m_baseBranchLabel, m_baseBranchCombo);
+    m_formLayout->addRow(m_baseBranchLabel, m_baseBranchCombo);
 
     m_fetchBeforeCreateCheck = new QCheckBox(
         QStringLiteral("创建前先执行 git fetch 拉取远端最新代码（基于远端分支时自动启用 --no-track）"),
         this
     );
-    form->addRow(QString(), m_fetchBeforeCreateCheck);
+    m_formLayout->addRow(QString(), m_fetchBeforeCreateCheck);
 
     m_newBranchLabel = new QLabel(QStringLiteral("新分支名:"), this);
-    m_newBranchEdit = new QLineEdit(this);
-    m_newBranchEdit->setPlaceholderText(QStringLiteral("例如: feat/sso-v2 或 fix/outbox-retry"));
-    form->addRow(m_newBranchLabel, m_newBranchEdit);
+    m_newBranchRowWidget = new QWidget(this);
+    auto *newBranchRow = new QHBoxLayout(m_newBranchRowWidget);
+    newBranchRow->setContentsMargins(0, 0, 0, 0);
+    newBranchRow->setSpacing(6);
+
+    m_newBranchEdit = new QLineEdit(m_newBranchRowWidget);
+    m_newBranchEdit->setPlaceholderText(QStringLiteral("输入英文分支名，或输入中文后点右侧“AI 生成”"));
+    m_aiGenerateBtn = new QPushButton(QStringLiteral("AI 生成"), m_newBranchRowWidget);
+    m_aiGenerateBtn->setObjectName(QStringLiteral("AiGenerateButton"));
+    m_aiConfigBtn = new QPushButton(QStringLiteral("配置"), m_newBranchRowWidget);
+    m_aiConfigBtn->setToolTip(QStringLiteral("配置 AI 模型与 OpenAI 兼容接口"));
+    newBranchRow->addWidget(m_newBranchEdit, 1);
+    newBranchRow->addWidget(m_aiGenerateBtn);
+    newBranchRow->addWidget(m_aiConfigBtn);
+    m_formLayout->addRow(m_newBranchLabel, m_newBranchRowWidget);
+
+    // AI 候选分支名展示区（未触发生成时隐藏，不占空间）
+    m_aiPanelWidget = new QWidget(this);
+    m_aiPanelWidget->setObjectName(QStringLiteral("AiCandidatesPanel"));
+    auto *aiPanelLayout = new QVBoxLayout(m_aiPanelWidget);
+    aiPanelLayout->setContentsMargins(10, 8, 10, 8);
+    aiPanelLayout->setSpacing(6);
+
+    m_aiStatusLabel = new QLabel(m_aiPanelWidget);
+    m_aiStatusLabel->setObjectName(QStringLiteral("AiStatusLabel"));
+    m_aiStatusLabel->setWordWrap(true);
+    aiPanelLayout->addWidget(m_aiStatusLabel);
+
+    m_aiCandidatesContainer = new QWidget(m_aiPanelWidget);
+    m_aiCandidatesLayout = new QVBoxLayout(m_aiCandidatesContainer);
+    m_aiCandidatesLayout->setContentsMargins(0, 0, 0, 0);
+    m_aiCandidatesLayout->setSpacing(4);
+    aiPanelLayout->addWidget(m_aiCandidatesContainer);
+    m_aiCandidatesContainer->hide();
+
+    m_formLayout->addRow(QString(), m_aiPanelWidget);
+    m_aiPanelWidget->hide();
 
     m_existingBranchLabel = new QLabel(QStringLiteral("本地分支:"), this);
     m_existingBranchCombo = new QComboBox(this);
-    form->addRow(m_existingBranchLabel, m_existingBranchCombo);
+    m_formLayout->addRow(m_existingBranchLabel, m_existingBranchCombo);
 
     m_targetPathLabel = new QLabel(this);
     m_targetPathLabel->setObjectName(QStringLiteral("CardPath"));
     m_targetPathLabel->setWordWrap(true);
-    form->addRow(QStringLiteral("落盘路径:"), m_targetPathLabel);
+    m_formLayout->addRow(QStringLiteral("落盘路径:"), m_targetPathLabel);
 
     m_noteEdit = new QLineEdit(this);
     m_noteEdit->setPlaceholderText(QStringLiteral("写一句中文说明，例如: SSO登录改版，重构token刷新"));
-    form->addRow(QStringLiteral("功能备注:"), m_noteEdit);
+    m_formLayout->addRow(QStringLiteral("功能备注:"), m_noteEdit);
 
     m_statusCombo = new QComboBox(this);
     for (const QString &key : allStatusKeys()) {
         m_statusCombo->addItem(statusLabel(key), key);
     }
-    form->addRow(QStringLiteral("初始状态:"), m_statusCombo);
+    m_formLayout->addRow(QStringLiteral("初始状态:"), m_statusCombo);
 
     auto *syncRow = new QHBoxLayout();
     m_syncFilesEdit = new QLineEdit(this);
@@ -98,9 +144,9 @@ CreateWorktreeDialog::CreateWorktreeDialog(
     m_syncModeCombo->setFixedWidth(110);
     syncRow->addWidget(m_syncFilesEdit, 1);
     syncRow->addWidget(m_syncModeCombo);
-    form->addRow(QStringLiteral("同步忽略文件:"), syncRow);
+    m_formLayout->addRow(QStringLiteral("同步忽略文件:"), syncRow);
 
-    root->addLayout(form);
+    root->addLayout(m_formLayout);
 
     m_openIdeCheck = new QCheckBox(QStringLiteral("创建完成后立即在默认 IDE 中打开"), this);
     m_openIdeCheck->setChecked(m_settings.autoOpenIdeAfterCreate);
@@ -120,8 +166,13 @@ CreateWorktreeDialog::CreateWorktreeDialog(
     connect(m_newBranchRadio, &QRadioButton::toggled, this, &CreateWorktreeDialog::onBranchModeChanged);
     connect(m_baseBranchCombo, &QComboBox::currentIndexChanged, this, &CreateWorktreeDialog::onBaseBranchChanged);
     connect(m_baseBranchCombo, &QComboBox::editTextChanged, this, &CreateWorktreeDialog::onBaseBranchChanged);
-    connect(m_newBranchEdit, &QLineEdit::textChanged, this, &CreateWorktreeDialog::updateTargetPathPreview);
+    connect(m_newBranchEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
+        updateTargetPathPreview();
+        updateCandidateSelectionHighlight(text.trimmed());
+    });
     connect(m_existingBranchCombo, &QComboBox::currentTextChanged, this, &CreateWorktreeDialog::updateTargetPathPreview);
+    connect(m_aiGenerateBtn, &QPushButton::clicked, this, &CreateWorktreeDialog::onAiGenerateClicked);
+    connect(m_aiConfigBtn, &QPushButton::clicked, this, &CreateWorktreeDialog::onOpenAiConfigClicked);
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     connect(createBtn, &QPushButton::clicked, this, &CreateWorktreeDialog::validateAndAccept);
 
@@ -142,7 +193,15 @@ CreateWorktreeDialog::CreateWorktreeDialog(
             m_existingBranchCombo->setCurrentIndex(branchIdx);
         }
     }
+
+    updateAiButtonTooltip();
     onBranchModeChanged();
+}
+
+CreateWorktreeDialog::~CreateWorktreeDialog() {
+    if (m_aiGenerator != nullptr) {
+        m_aiGenerator->cancelActiveRequest();
+    }
 }
 
 void CreateWorktreeDialog::onProjectChanged(int index) {
@@ -216,11 +275,211 @@ void CreateWorktreeDialog::onBranchModeChanged() {
     m_baseBranchCombo->setVisible(isNew);
     m_fetchBeforeCreateCheck->setVisible(isNew);
     m_newBranchLabel->setVisible(isNew);
-    m_newBranchEdit->setVisible(isNew);
+    m_newBranchRowWidget->setVisible(isNew);
 
     m_existingBranchLabel->setVisible(!isNew);
     m_existingBranchCombo->setVisible(!isNew);
+    updateAiPanelVisibility();
     updateTargetPathPreview();
+}
+
+void CreateWorktreeDialog::updateAiPanelVisibility() {
+    const bool showPanel = m_newBranchRadio->isChecked() && m_hasAiPanelContent;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 4, 0)
+    m_formLayout->setRowVisible(m_aiPanelWidget, showPanel);
+#else
+    m_aiPanelWidget->setVisible(showPanel);
+#endif
+}
+
+void CreateWorktreeDialog::updateAiButtonTooltip() {
+    QString err;
+    if (AiBranchGenerator::validateSettings(m_settings, &err)) {
+        m_aiGenerateBtn->setToolTip(
+            QStringLiteral("根据中文描述生成 3 个英文候选分支名（当前模型: %1）").arg(m_settings.aiModel.trimmed())
+        );
+    } else {
+        m_aiGenerateBtn->setToolTip(QStringLiteral("尚未配置 AI 模型，点击可快速前往配置"));
+    }
+}
+
+QString CreateWorktreeDialog::resolveAiInputText() const {
+    const QString branchInput = m_newBranchEdit->text().trimmed();
+    const QString noteInput = m_noteEdit->text().trimmed();
+
+    // 若当前新分支名框里就是刚点选过的英文候选，优先沿用原始中文描述（或已填备注）重新生成
+    if (!branchInput.isEmpty() && m_lastCandidates.contains(branchInput)) {
+        if (!m_lastAiSourceText.isEmpty()) {
+            return m_lastAiSourceText;
+        }
+        if (!noteInput.isEmpty()) {
+            return noteInput;
+        }
+    }
+
+    if (!branchInput.isEmpty()) {
+        return branchInput;
+    }
+    return noteInput;
+}
+
+void CreateWorktreeDialog::onOpenAiConfigClicked() {
+    AiConfigDialog dlg(m_settings, this);
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+    m_settings = dlg.resultSettings();
+    if (m_store != nullptr) {
+        m_store->saveSettings(m_settings);
+    }
+    updateAiButtonTooltip();
+    emit settingsUpdated(m_settings);
+}
+
+void CreateWorktreeDialog::onAiGenerateClicked() {
+    QString validationErr;
+    if (!AiBranchGenerator::validateSettings(m_settings, &validationErr)) {
+        const auto reply = QMessageBox::question(
+            this,
+            QStringLiteral("尚未配置 AI 模型"),
+            validationErr + QStringLiteral("\n\n是否现在打开 AI 模型配置窗口？"),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::Yes
+        );
+        if (reply != QMessageBox::Yes) {
+            return;
+        }
+        onOpenAiConfigClicked();
+        if (!AiBranchGenerator::validateSettings(m_settings, &validationErr)) {
+            return;
+        }
+    }
+
+    const QString sourceText = resolveAiInputText();
+    if (sourceText.isEmpty()) {
+        m_hasAiPanelContent = true;
+        clearAiCandidates();
+        setAiStatus(QStringLiteral("请先在“新分支名”或“功能备注”中输入中文需求描述，再点击 AI 生成。"), QStringLiteral("error"));
+        updateAiPanelVisibility();
+        m_newBranchEdit->setFocus();
+        return;
+    }
+
+    m_lastAiSourceText = sourceText;
+    m_hasAiPanelContent = true;
+    clearAiCandidates();
+    setAiStatus(
+        QStringLiteral("正在调用 %1 生成 3 个英文候选分支名...").arg(m_settings.aiModel.trimmed()),
+        QStringLiteral("info")
+    );
+    updateAiPanelVisibility();
+
+    m_aiGenerateBtn->setEnabled(false);
+    m_aiGenerateBtn->setText(QStringLiteral("生成中..."));
+    m_aiConfigBtn->setEnabled(false);
+
+    QString repoName;
+    const int idx = m_projectCombo->currentIndex();
+    if (idx >= 0 && idx < m_projects.size()) {
+        repoName = m_projects.at(idx).name;
+    }
+    const QString baseRef = currentBaseRef();
+
+    QPointer<CreateWorktreeDialog> guard(this);
+    m_aiGenerator->generateBranchCandidates(
+        m_settings,
+        sourceText,
+        repoName,
+        baseRef,
+        [guard](const AiGenerateResult &res) {
+            if (!guard) {
+                return;
+            }
+            guard->m_aiGenerateBtn->setEnabled(true);
+            guard->m_aiGenerateBtn->setText(QStringLiteral("AI 生成"));
+            guard->m_aiConfigBtn->setEnabled(true);
+
+            if (!res.ok || res.candidates.isEmpty()) {
+                guard->clearAiCandidates();
+                guard->setAiStatus(
+                    QStringLiteral("生成失败: ") + res.errorMessage,
+                    QStringLiteral("error")
+                );
+                guard->updateAiPanelVisibility();
+                return;
+            }
+
+            guard->m_lastCandidates = res.candidates;
+            guard->setAiStatus(
+                QStringLiteral("点击下方候选填入新分支名（模型: %1，可再点“AI 生成”换一批）：")
+                    .arg(guard->m_settings.aiModel.trimmed()),
+                QStringLiteral("success")
+            );
+            guard->renderAiCandidates(res.candidates);
+            guard->updateAiPanelVisibility();
+        }
+    );
+}
+
+void CreateWorktreeDialog::clearAiCandidates() {
+    m_candidateButtons.clear();
+    while (QLayoutItem *item = m_aiCandidatesLayout->takeAt(0)) {
+        if (QWidget *w = item->widget()) {
+            w->deleteLater();
+        }
+        delete item;
+    }
+    m_aiCandidatesContainer->hide();
+}
+
+void CreateWorktreeDialog::renderAiCandidates(const QStringList &candidates) {
+    clearAiCandidates();
+    for (int i = 0; i < candidates.size(); ++i) {
+        const QString branch = candidates.at(i);
+        auto *btn = new QPushButton(QStringLiteral("%1.  %2").arg(i + 1).arg(branch), m_aiCandidatesContainer);
+        btn->setObjectName(QStringLiteral("AiCandidateButton"));
+        btn->setProperty("candidateBranch", branch);
+        btn->setProperty("selected", false);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setToolTip(QStringLiteral("点击将 %1 填入新分支名").arg(branch));
+        connect(btn, &QPushButton::clicked, this, [this, branch]() {
+            onCandidateSelected(branch);
+        });
+        m_aiCandidatesLayout->addWidget(btn);
+        m_candidateButtons.append(btn);
+    }
+    m_aiCandidatesContainer->show();
+    updateCandidateSelectionHighlight(m_newBranchEdit->text().trimmed());
+}
+
+void CreateWorktreeDialog::onCandidateSelected(const QString &branchName) {
+    m_newBranchEdit->setText(branchName);
+    if (m_noteEdit->text().trimmed().isEmpty() && AiBranchGenerator::containsChinese(m_lastAiSourceText)) {
+        m_noteEdit->setText(m_lastAiSourceText);
+    }
+    updateCandidateSelectionHighlight(branchName);
+}
+
+void CreateWorktreeDialog::updateCandidateSelectionHighlight(const QString &selectedBranch) {
+    for (QPushButton *btn : m_candidateButtons) {
+        if (btn == nullptr) {
+            continue;
+        }
+        const bool isSelected = !selectedBranch.isEmpty()
+            && btn->property("candidateBranch").toString() == selectedBranch;
+        if (btn->property("selected").toBool() != isSelected) {
+            btn->setProperty("selected", isSelected);
+            btn->style()->unpolish(btn);
+            btn->style()->polish(btn);
+        }
+    }
+}
+
+void CreateWorktreeDialog::setAiStatus(const QString &text, const QString &state) {
+    m_aiStatusLabel->setText(text);
+    m_aiStatusLabel->setProperty("aiState", state);
+    m_aiStatusLabel->style()->unpolish(m_aiStatusLabel);
+    m_aiStatusLabel->style()->polish(m_aiStatusLabel);
 }
 
 QString CreateWorktreeDialog::currentBaseRef() const {
@@ -313,6 +572,10 @@ bool CreateWorktreeDialog::openIdeAfterCreate() const {
 
 QString CreateWorktreeDialog::selectedRepoPath() const {
     return m_projectCombo->currentData().toString();
+}
+
+AppSettings CreateWorktreeDialog::currentSettings() const {
+    return m_settings;
 }
 
 } // namespace wt

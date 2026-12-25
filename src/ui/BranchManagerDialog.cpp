@@ -745,7 +745,10 @@ void BranchManagerDialog::handleCreateWorktreeFromBranch(const LocalBranchInfo &
         return;
     }
 
-    CreateWorktreeDialog dialog(m_repos, m_settings, repo->mainRepoPath, this, branch.name);
+    CreateWorktreeDialog dialog(m_repos, m_settings, repo->mainRepoPath, this, branch.name, m_store);
+    connect(&dialog, &CreateWorktreeDialog::settingsUpdated, this, [this](const AppSettings &updated) {
+        m_settings = updated;
+    });
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
